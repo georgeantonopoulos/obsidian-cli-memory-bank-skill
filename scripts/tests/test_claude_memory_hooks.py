@@ -70,6 +70,7 @@ class ClaudeSessionStartHookTests(unittest.TestCase):
     def test_requires_loading_the_skill_when_health_check_fails(self) -> None:
         output = self._run(1)
         self.assertIn("health check failed", output)
+        self.assertNotIn("WARNING", output)
         self.assertIn("Load the obsidian-cli-memory-bank skill", output)
 
     SUMMARY = (
