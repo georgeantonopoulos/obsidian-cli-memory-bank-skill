@@ -45,11 +45,11 @@ from obsidian_hook_common import (  # noqa: E402
 _SUMMARY_WAIT_S = 20.0
 _BACKGROUND_FLAG = "--save-compaction"
 
-# Mandatory: the skill's recall and capture rules must be in context from the first turn.
+# The skill's recall and capture rules should be in context from the first turn.
 LOAD_SKILL_DIRECTIVE = (
-    "[obsidian-memory] MANDATORY: before your first reply in this session, invoke the "
-    "Skill tool with skill \"obsidian-cli-memory-bank\" (once per session, even if the "
-    "first task looks self-contained). Then follow its rules for recall and capture."
+    "[obsidian-memory] Load the obsidian-cli-memory-bank skill (Skill tool) before your first "
+    "reply, once per session, even if the first task looks self-contained: it holds the rules "
+    "for when to recall project memory and what to record."
 )
 ANTIGRAVITY_SKILL_DIRECTIVE = (
     "[obsidian-memory] Read the `obsidian-cli-memory-bank` skill when prior project decisions, "
@@ -146,11 +146,11 @@ def main() -> int:
         # Surface the issue so the agent knows memory hooks may be degraded
         detail = (stderr or "").strip()[:300] or (stdout or "").strip()[:300] or "unknown error"
         status_line = (
-            f"[obsidian-memory] WARNING: Obsidian vault health check failed for "
+            f"[obsidian-memory] Obsidian vault health check failed for "
             f"{project}. Memory hooks may not work this session. "
             f"Detail: {detail}"
         )
-        user_notice = f"Memory: WARNING — vault health check failed for {project}."
+        user_notice = f"Memory: vault health check failed for {project}."
 
     if antigravity:
         body = "\n".join([status_line, ANTIGRAVITY_SKILL_DIRECTIVE, capture_directive(project)])

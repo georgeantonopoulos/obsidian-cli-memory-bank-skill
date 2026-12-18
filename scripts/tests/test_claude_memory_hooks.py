@@ -62,15 +62,15 @@ class ClaudeSessionStartHookTests(unittest.TestCase):
     def test_requires_loading_the_skill_when_vault_is_healthy(self) -> None:
         output = self._run(0)
         self.assertIn("Vault healthy for demo", output)
-        self.assertIn('MANDATORY', output)
-        self.assertIn('skill "obsidian-cli-memory-bank"', output)
+        self.assertIn("Load the obsidian-cli-memory-bank skill", output)
+        self.assertNotIn("MANDATORY", output)
         self.assertIn('obmem record-run --project "demo"', output)
         self.assertIn("including work done only in a browser", output)
 
     def test_requires_loading_the_skill_when_health_check_fails(self) -> None:
         output = self._run(1)
-        self.assertIn("WARNING", output)
-        self.assertIn('skill "obsidian-cli-memory-bank"', output)
+        self.assertIn("health check failed", output)
+        self.assertIn("Load the obsidian-cli-memory-bank skill", output)
 
     SUMMARY = (
         "This session is being continued from a previous conversation that ran out of context. "
