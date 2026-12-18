@@ -3,10 +3,11 @@
 ## Unreleased
 
 - **Hook messages to Claude use plain sentences.** The SessionStart and
-  prompt hooks no longer say "MANDATORY" or "WARNING"; each line now states
-  the step and its reason (load the skill because it holds the recall and
-  record rules; record milestones because the Stop hook only captures turns
-  that edited files). Current models over-apply rules written as all-caps
+  prompt hooks no longer say "MANDATORY" or "WARNING"; each instruction now
+  states the step and its reason (load the skill because it holds the recall
+  and record rules; record milestones because the Stop hook only captures
+  turns that edited files). A failed vault health check now tells the user
+  that memory may not work this session. Current models over-apply rules written as all-caps
   pressure. What the hooks ask for is unchanged.
 
 - **The prompt hook no longer stalls a prompt for 20 s.** When the Jev request

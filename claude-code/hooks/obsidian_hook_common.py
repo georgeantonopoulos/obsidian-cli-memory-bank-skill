@@ -84,7 +84,7 @@ def capture_directive(project: str) -> str:
     so milestones reached in a browser or another tool are lost unless Claude records them.
     """
     return (
-        "[obsidian-memory] When a turn reaches a milestone (a decision, a cause or fix, a verified "
+        "[obsidian-memory] At the end of every turn that reaches a milestone (a decision, a cause or fix, a verified "
         "result, something shipped, published or scheduled), record it with "
         f"`obmem record-run --project \"{project}\"` before your final reply, including work done "
         "only in a browser or another tool. The Stop hook only captures turns that edited files, "

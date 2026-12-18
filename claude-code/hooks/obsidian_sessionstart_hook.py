@@ -150,7 +150,7 @@ def main() -> int:
             f"{project}. Memory hooks may not work this session. "
             f"Detail: {detail}"
         )
-        user_notice = f"Memory: vault health check failed for {project}."
+        user_notice = f"Memory: vault health check failed for {project}; memory may not work this session."
 
     if antigravity:
         body = "\n".join([status_line, ANTIGRAVITY_SKILL_DIRECTIVE, capture_directive(project)])
