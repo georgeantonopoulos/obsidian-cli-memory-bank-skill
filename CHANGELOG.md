@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Hook messages to Claude use plain sentences.** The SessionStart and
+  prompt hooks no longer say "MANDATORY" or "WARNING"; each instruction now
+  states the step and its reason (load the skill because it holds the recall
+  and record rules; record milestones because the Stop hook only captures
+  turns that edited files). A failed vault health check now tells the user
+  that memory may not work this session. Current models over-apply rules written as all-caps
+  pressure. What the hooks ask for is unchanged.
+
 - **The prompt hook no longer stalls a prompt for 20 s.** When the Jev request
   hung, the memory search waited out the hook's 20 s limit, so the prompt sat
   for 20 s and got no memory. urlopen's timeout covers each socket wait, not
