@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).parent))
 from obsidian_hook_common import (  # noqa: E402
     active_context,
+    answered_question,
     is_answer_prompt,
     is_antigravity_payload,
     is_progress_reply,
@@ -28,6 +29,7 @@ from obsidian_hook_common import (  # noqa: E402
     mark_turn_logged,
     only_ignored_edits,
     read_payload,
+    recent_prompts,
     record_run,
     reply_title,
     session_id_from,
@@ -55,6 +57,24 @@ def _substantial(payload: dict, turn: dict) -> bool:
         return False
     text = " ".join(strip_reminders(reply).split())
     return len(text) >= _SUBSTANTIAL_REPLY_CHARS and not is_progress_reply(text)
+
+
+# A wrapper's body is another session's message or a whole compaction summary
+# (which has a note of its own); this much of it says what started the turn.
+_WRAPPER_PROMPT_CHARS = 500
+_CONTINUED_PREFIX = "This session is being continued from a previous conversation"
+
+
+def _stored_prompt(prompt: str, transcript_path: object) -> str:
+    """What the note keeps as the prompt when no one typed it."""
+    if not prompt.startswith(_CONTINUED_PREFIX):
+        return truncate(prompt, _WRAPPER_PROMPT_CHARS)
+    typed = recent_prompts(transcript_path, limit=20) if isinstance(transcript_path, str) else []
+    for text in reversed(typed):
+        text = " ".join(strip_reminders(text).split())
+        if text and not is_wrapper_prompt(text) and not is_answer_prompt(text) and not answered_question(text):
+            return "Continued after a compaction. Last request: " + truncate(text, _WRAPPER_PROMPT_CHARS)
+    return "Continued after a compaction."
 
 
 def main() -> int:
@@ -113,8 +133,14 @@ def main() -> int:
     # continued session) or a bare answer ("yes, go ahead") does not, so the
     # reply's opening sentence does instead.
     title = prompt
-    if not prompt or is_wrapper_prompt(prompt) or is_answer_prompt(prompt):
-        title = reply_title(summary) or prompt
+    decision = answered_question(prompt)
+    wrapper = is_wrapper_prompt(prompt)
+    if not prompt or wrapper or decision or is_answer_prompt(prompt):
+        title = reply_title(summary) or decision or prompt
+    if decision:
+        prompt = decision
+    elif wrapper:
+        prompt = _stored_prompt(prompt, transcript_path)
     edited = turn["edited_files"]
     if antigravity:
         actions = "Auto-captured from Antigravity Stop event."
@@ -137,6 +163,7 @@ def main() -> int:
         actions=actions,
         tags=tags,
         session=session_id,
+        decisions=decision,
     )
     if result.returncode == 0:
         mark_turn_logged(session_id, start_id)

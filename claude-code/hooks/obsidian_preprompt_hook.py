@@ -128,7 +128,9 @@ _MACHINE_PROMPT_RES = (
     re.compile(r"Another Claude session sent a message:", re.IGNORECASE),
     re.compile(r"This session is being continued from a previous conversation", re.IGNORECASE),
     # A subagent's final report reaches the hook without the "Another Claude
-    # session" line, so its file paths and line numbers were searched.
+    # session" line, so its file paths and line numbers were searched. Newer
+    # Claude Code versions wrap it in an <agent-message from="..."> tag.
+    re.compile(r"<agent-message\b", re.IGNORECASE),
     re.compile(r"\[Subagent hand-back\]", re.IGNORECASE),
 )
 # Auto-copies of the agent's memory files ("Memory sync: x.md"); those load anyway.

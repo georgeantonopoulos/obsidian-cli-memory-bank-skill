@@ -42,7 +42,8 @@ def setUpModule() -> None:
     # Keep the user's own ~/.config/obmem/wrapper-prompts.txt out of the tests.
     global _WRAPPER_ENV
     tmp = tempfile.mkdtemp()
-    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
+    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt"),
+                                                      "OBMEM_ANSWER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
     _WRAPPER_ENV.start()
 
 
@@ -189,6 +190,28 @@ class ClaudeSessionStartHookTests(unittest.TestCase):
         self.assertIn("Primary request and intent: Fix the export hook properly.", digest)
         self.assertIn("1. Errors in the build: first item", digest)
         self.assertIn("Errors and fixes: - none", digest)
+
+    def test_section_headers_without_a_colon_are_read(self) -> None:
+        for head in ("{n}. **{name}**", "## {n}. {name}", "**{n}. {name}**", "{n}. {name}"):
+            with self.subTest(head=head):
+                text = "Summary:\n" + "\n".join(
+                    head.format(n=n, name=name) + "\n" + body for n, name, body in (
+                        (1, "Primary Request and Intent", "Fix the export hook properly."),
+                        (3, "Files and Code Sections", "2. Files moved to the new folder"),
+                        (4, "Errors and Fixes", "- Frame count was off by one."),
+                        (8, "Current Work", "Re-running the export tests now."))) + "\n"
+                topic, digest = COMMON.digest_compact_summary(text)
+                self.assertEqual(topic, "Re-running the export tests now.")
+                self.assertIn("Primary request and intent: Fix the export hook properly.", digest)
+                self.assertIn("Frame count was off by one.", digest)
+                self.assertNotIn("Files moved", digest)
+
+    def test_section_header_with_a_note_after_the_name_is_read(self) -> None:
+        topic, digest = COMMON.digest_compact_summary(
+            "Summary:\n1. **Primary Request and Intent** (typed today)\nFix the export hook.\n"
+            "2. **Current Work**\nRe-running the export tests now.\n")
+        self.assertEqual(topic, "Re-running the export tests now.")
+        self.assertIn("Primary request and intent: (typed today) Fix the export hook.", digest)
 
     def test_plain_session_start_saves_nothing(self) -> None:
         doctor = unittest.mock.Mock(returncode=0, stdout="", stderr="")
@@ -714,6 +737,8 @@ Progress uses measured counts.
             "This session is being continued from a previous conversation. Export render settings work",
             "[Subagent hand-back] The text below is the final report of a subagent.\n"
             "  Export render settings checked at render.py:1038",
+            '<agent-message from="reviewer">\n[Subagent hand-back] The text below is the final report.\n'
+            "  Export render settings checked at render.py:1038\n</agent-message>",
         ):
             with self.subTest(prompt=prompt[:30]):
                 self.assertEqual(self._searches_for(prompt), [])
@@ -1172,6 +1197,62 @@ class StopHookTests(unittest.TestCase):
                        "correct the typo in README", "fine tune the model on X",
                        "no tests run in CI, add them", "all tests failing in CI, please fix"):
             self.assertFalse(COMMON.is_answer_prompt(prompt), prompt)
+
+    def test_long_wrapper_prompts_are_cut(self) -> None:
+        body = "please check the export " * 200
+        start = {"type": "user", "uuid": "u1", "isMeta": True, "origin": {"kind": "peer", "name": "Lead", "body": body},
+                 "message": {"content": "Another Claude session sent a message: " + body}}
+        kwargs = self._titled(start, "The export now keeps every frame.")
+        self.assertTrue(kwargs["prompt"].startswith("Message from Lead: please check"))
+        self.assertLessEqual(len(kwargs["prompt"]), 520)
+
+    def test_typed_prompts_are_not_cut(self) -> None:
+        body = "please check the export " * 60
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": body}}
+        self.assertGreater(len(self._titled(start, "The export now keeps every frame.")["prompt"]), 1200)
+
+    def test_continued_session_note_stores_the_last_request_not_the_summary(self) -> None:
+        entries = [
+            {"type": "user", "uuid": "u0", "origin": {"kind": "human"}, "message": {"content": "fix the export hook"}},
+            {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "yes"}},
+            {"type": "system", "subtype": "compact_boundary"},
+            {"type": "user", "uuid": "u2", "isCompactSummary": True, "message": {
+                "content": "This session is being continued from a previous conversation that ran out of context. "
+                           + "Long summary. " * 300}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "/b.py"}},
+                {"type": "text", "text": "The export now keeps every frame."}]}},
+        ]
+        with self._state():
+            kwargs = self._run_stop(entries).call_args.kwargs
+        self.assertEqual(kwargs["prompt"], "Continued after a compaction. Last request: fix the export hook")
+        self.assertEqual(kwargs["title"], "The export now keeps every frame.")
+
+    def test_clicked_answer_is_stored_as_a_decision(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "answers.txt"
+        path.write_text('Approval bot: "(?P<answer>.+?)" to "(?P<question>.+?)"\n(unclosed\n.*\n', encoding="utf-8")
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {
+            "content": 'Approval bot: "Keep both" to "Which export format?" (sent from the web page; other options: x)'}}
+        with patch.dict(os.environ, {"OBMEM_ANSWER_PROMPTS_FILE": str(path)}):
+            kwargs = self._titled(start, "The export now writes both formats.")
+            self.assertEqual(kwargs["decisions"], "Which export format? Answer: Keep both")
+            self.assertEqual(kwargs["prompt"], "Which export format? Answer: Keep both")
+            self.assertEqual(kwargs["title"], "The export now writes both formats.")
+            self.assertEqual(COMMON.answered_question("fix the export hook"), "")
+        self.assertEqual(self._titled(start, "The export now writes both formats.")["decisions"], "")
+
+    def test_title_skips_an_opening_status_sentence(self) -> None:
+        for reply in ("The full test suite is running. The export now keeps every frame.",
+                      "Waiting on CI. The export now keeps every frame.",
+                      "Both reviews are still running. I'll report when they finish. The export now keeps every frame.",
+                      "The build is running:\n\n- The export now keeps every frame."):
+            with self.subTest(reply=reply[:30]):
+                self.assertEqual(COMMON.reply_title(reply), "The export now keeps every frame.")
+        for reply in ("The old hook is still running twice per turn. Fix is in.",
+                      "The tests are running faster now that the cache is shared."):
+            with self.subTest(reply=reply[:30]):
+                self.assertEqual(COMMON.reply_title(reply).split(".")[0], reply.split(".")[0])
+        self.assertEqual(COMMON.reply_title("The full test suite is running."), "The full test suite is running.")
 
     def test_too_short_reply_keeps_the_wrapper_title(self) -> None:
         start = {"type": "user", "uuid": "u1", "isMeta": True, "origin": {"kind": "peer", "name": "Reviewer", "body": "status?"},

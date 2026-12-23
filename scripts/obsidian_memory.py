@@ -3247,6 +3247,8 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
         except (OSError, UnicodeDecodeError):
             continue
         front = text.split("\n---", 1)[0] if text.startswith("---") else ""
+        if _is_compaction_note(front):  # rewritten by the session's next compaction
+            continue
         found = _FRONT_SESSION_RE.search(front)
         note_session = found.group(1).strip() if found else ""
         # A note already merged into: its newest update says whether the work is still open.
@@ -3257,6 +3259,65 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
                 None, new_summary.lower(), old_summary.lower()).ratio() >= _MERGE_SIMILARITY:
             return note, "nearly the same as a recent save"
     return None
+
+
+# Both tags: a note someone records *about* compaction carries only the second.
+_COMPACTION_TAGS = {"auto-log", "compaction"}
+
+
+def _is_compaction_note(front: str) -> bool:
+    return _COMPACTION_TAGS <= set(re.findall(r'^\s*- "?([\w-]+)"?\s*$', front, re.MULTILINE))
+
+
+def _compaction_target(runs_dir: Path, session: str, now: Optional[datetime] = None) -> Optional[Path]:
+    """Today's compaction note of this session, or None.
+
+    Each compaction summary restates the session so far, so a long session
+    otherwise leaves dozens of near-copies a day that crowd out other notes."""
+    if not session:
+        return None
+    day = (now or datetime.now()).strftime("%Y-%m-%d")
+    for note in sorted(runs_dir.glob(f"{day}-*.md"), reverse=True):
+        try:
+            text = note.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        front = text.split("\n---", 1)[0] if text.startswith("---") else ""
+        found = _FRONT_SESSION_RE.search(front)
+        if found and found.group(1).strip() == session and _is_compaction_note(front):
+            return note
+    return None
+
+
+_EARLIER_HEADING = "## Earlier Compactions"
+
+
+def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
+    """Put the newest summary in ``note``; the one it replaces leaves its title."""
+    title = args.title.strip()
+
+    def transform(body: str) -> Tuple[str, int]:
+        old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
+        summary = re.search(r"^## Summary\n.*?(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
+        if not old_title or not summary:
+            return body, 0
+        body = body[:summary.start()] + f"## Summary\n{args.summary.strip()}\n\n" + body[summary.end():]
+        body = body[:old_title.start()] + f"# {title}" + body[old_title.end():]
+        stamp = escape_yaml(now_iso())
+        # `created` too: prompt search uses it to tell whether the session
+        # still holds this text in its context.
+        for field, value in (("title", escape_yaml(title)), ("created", stamp), ("updated", stamp)):
+            body = re.sub(rf"^{field}:.*$", lambda _m: f"{field}: {value}", body, count=1, flags=re.MULTILINE)
+        earlier = f"- Until {datetime.now().strftime('%H:%M')}: {old_title.group(1).strip()}"
+        body = body.rstrip("\n")
+        if _EARLIER_HEADING in body:
+            head, rest = body.split(_EARLIER_HEADING, 1)
+            body = f"{head}{_EARLIER_HEADING}\n{earlier}\n{rest.lstrip(chr(10))}"
+        else:
+            body += f"\n\n{_EARLIER_HEADING}\n{earlier}"
+        return body + "\n", 1
+
+    return bool(_rewrite_note(note, transform))
 
 
 def _merge_into_run(note: Path, args: argparse.Namespace) -> bool:
@@ -3294,7 +3355,19 @@ def cmd_record_run(args: argparse.Namespace) -> None:
         if isinstance(value, str):
             setattr(args, field, _without_dead_links(value, notes))
 
-    if not getattr(args, "no_merge", False):
+    compaction = _COMPACTION_TAGS <= set(parse_tags(args.tags))
+    if compaction and not getattr(args, "no_merge", False):
+        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""))
+        if earlier is not None:
+            note = earlier.relative_to(vault_path)
+            if cli.dry_run:
+                print(f"[dry-run] would replace the summary in {note.as_posix()}")
+                return
+            if _replace_compaction(earlier, args):
+                print(f"Recorded run note: {note.as_posix()}")
+                print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
+                return
+    elif not getattr(args, "no_merge", False):
         target = _merge_target(vault_path / paths.runs_dir,
                                _run_extra(args).get("session", ""), args.summary)
         if target is not None:
@@ -3315,6 +3388,12 @@ def cmd_record_run(args: argparse.Namespace) -> None:
     run_slug = slugify(args.title) or "run"
     timestamp = datetime.now().strftime("%Y-%m-%d-%H%M")
     run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}.md"
+    copy = 2
+    # ensure_note leaves an existing note alone, so a second save with the same
+    # title within the minute would be reported as recorded but lost.
+    while (vault_path / run_note_path).exists():
+        run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}-{copy}.md"
+        copy += 1
     run_tags = parse_tags(args.tags) + [paths.project_slug, "run"]
     frontmatter = build_frontmatter(
         note_type="run",

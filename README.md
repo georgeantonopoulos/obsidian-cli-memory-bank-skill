@@ -152,7 +152,7 @@ The skill works anywhere an agent can run shell commands. For runtimes with life
 | Before response | Search vault for relevant context | `UserPromptSubmit` | `PreInvocation` | — |
 | After response | Log a structured run note | `Stop` | `Stop` | `agent-turn-complete` |
 | Before compaction | Mark the session as compacted | `PreCompact` | — | — |
-| After compaction | Save the compaction summary as a run note | `SessionStart` (`compact`) | — | — |
+| After compaction | Save the compaction summary (one run note per session per day) | `SessionStart` (`compact`) | — | — |
 | After memory write | Mirror `MEMORY.md` to vault | `PostToolUse` | — | — |
 
 ### Claude Code
@@ -275,7 +275,7 @@ Use `./antigravity/install.sh --copy` for a self-contained copy, or `--workspace
 | `PreInvocation` | Searches Obsidian once per new user turn (deduplicated across tool-loop calls) and injects excerpts with an inline `Memory:` notice |
 | `Stop` | Parses Antigravity's `transcript.jsonl` on normal completion and logs edited turns (`antigravity,auto-log`) without blocking stop |
 
-All hooks silently no-op when no vault is mapped for the current workspace and honor the same optional config files (`query-ignore.txt`, `capture-ignore.txt`, `wrapper-prompts.txt`) and env vars (`OBMEM_HOOKS`, `OBMEM_STOP_LOG`, `OBMEM_JEV_MIN`) as Claude Code.
+All hooks silently no-op when no vault is mapped for the current workspace and honor the same optional config files (`query-ignore.txt`, `capture-ignore.txt`, `wrapper-prompts.txt`, `answer-prompts.txt`) and env vars (`OBMEM_HOOKS`, `OBMEM_STOP_LOG`, `OBMEM_JEV_MIN`) as Claude Code.
 
 Direct CLI calls work without hooks, and the legacy custom JSON runner adapter (`scripts/antigravity_notify_hook.py`) remains available for backward compatibility.
 
