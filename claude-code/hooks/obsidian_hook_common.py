@@ -109,7 +109,7 @@ _SECRET_PATTERNS = (
     # key=value / key: value where the key names a secret
     re.compile(
         r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|token|secret|passw(?:or)?d|credential)[A-Za-z0-9_]*)"
-        r"(\s*[=:]\s*)[\"']?[^\s\"']{8,}[\"']?"
+        r"(\s*[=:]\s*)(?!\[redacted)[\"']?[^\s\"']{8,}[\"']?"
     ),
     # Long opaque tokens: 32+ chars mixing letters and digits (hex digests, JWT parts,
     # keys). Hyphens are excluded so dated note slugs and UUIDs survive.
@@ -607,14 +607,15 @@ def digest_compact_summary(text: str) -> Tuple[str, str]:
         if rest.count("**") % 2:  # the heading's own closing bold mark
             rest = rest.replace("**", "", 1)
         name = (head.group("name") or head.group("bare")).strip().lower()
-        sections[name] = (rest + "\n" + text[head.end():end]).strip()
+        # Before any cut below: half a key no longer looks like one.
+        sections[name] = redact_secrets((rest + "\n" + text[head.end():end]).strip())
     parts = []
     for key, budget in _SUMMARY_KEEP:
         name = next((n for n in sections if n.startswith(key)), None)
         if name and sections[name]:
             parts.append(f"{name.capitalize()}: {truncate(sections[name], budget)}")
     if not parts:
-        return "", truncate(text, 3000)
+        return "", truncate(redact_secrets(text), 3000)
     # What the session was doing when it compacted names the note best; the
     # request is the fallback. Label lines ("Earlier this session:") are skipped.
     topic = ""
@@ -1068,10 +1069,11 @@ def record_run(workspace: str, project: str, *, title: str, prompt: str, summary
     cmd = [
         obmem_bin(), "record-run",
         "--project", project,
-        "--title", truncate(redact_secrets(title), 80),
-        "--prompt", truncate(redact_secrets(prompt), 3000),
-        "--summary", truncate(redact_secrets(summary), 3000),
-        "--actions", truncate(redact_secrets(actions), 1000),
+        # "=": text that starts with a dash would otherwise read as an option and lose the note.
+        "--title=" + truncate(redact_secrets(title), 80),
+        "--prompt=" + truncate(redact_secrets(prompt), 3000),
+        "--summary=" + truncate(redact_secrets(summary), 3000),
+        "--actions=" + truncate(redact_secrets(actions), 1000),
         "--tags", tags,
         "--workspace", workspace,
         # Captured turns are titled after the message that started them, so
@@ -1079,7 +1081,7 @@ def record_run(workspace: str, project: str, *, title: str, prompt: str, summary
         "--no-auto-relate",
     ]
     if decisions:
-        cmd += ["--decisions", truncate(redact_secrets(decisions), 600)]
+        cmd.append("--decisions=" + truncate(redact_secrets(decisions), 600))
     # Through the environment, not a flag: an older obmem without --session would
     # reject the flag and lose the note; it simply ignores the variable.
     env = {**os.environ, "OBMEM_SESSION_ID": session} if session else None

@@ -283,6 +283,43 @@ class ObsidianMemoryTests(unittest.TestCase):
             self.assertEqual(won.count(True), 1)
             self.assertEqual((Path(tmp) / note).read_text(), f"save {won.index(True)}")
 
+    def test_summary_that_lands_after_the_note_was_picked_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            fallback = "Recent requests before compaction:\n- fix one"
+            self._compaction(vault, "Compaction summary: demo", fallback)
+            note = next((vault / "Project Memory/demo/Runs").glob("*.md"))
+            self._compaction(vault, "Compaction: export", "The full state of the work.")
+            late = argparse.Namespace(title="Compaction summary: demo", summary=fallback)
+            self.assertFalse(obsidian_memory._replace_compaction(note, late))
+            self.assertIn("The full state of the work.", note.read_text())
+
+    def test_simultaneous_state_updates_are_all_counted_and_never_read_half_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            obsidian_memory.ConfigStore(state).set_vault(Path(tmp), None)
+
+            def bump(_: int) -> str:
+                store = obsidian_memory.ConfigStore(state)
+                store.bump_run_counter(Path(tmp), "demo")
+                return store.resolve_vault(None)
+
+            with ThreadPoolExecutor(8) as pool:
+                vaults = list(pool.map(bump, range(80)))
+            self.assertEqual(set(vaults), {str(Path(tmp).resolve())})
+            self.assertEqual(obsidian_memory.ConfigStore(state).bump_run_counter(Path(tmp), "demo"), 81)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+    def test_state_file_behind_a_link_stays_a_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real, link = Path(tmp) / "real.json", Path(tmp) / "state.json"
+            obsidian_memory.ConfigStore(real).set_vault(Path(tmp), None)
+            link.symlink_to(real)
+            obsidian_memory.ConfigStore(link).set_audit_every_runs(9)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(obsidian_memory.ConfigStore(real).get_audit_every_runs(), 9)
+
     def test_compactions_of_other_sessions_and_days_keep_their_own_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)

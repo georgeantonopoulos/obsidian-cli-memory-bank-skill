@@ -252,20 +252,50 @@ class ConfigStore:
             self._write_state(data)
 
     def _write_state(self, data: Dict[str, object]) -> None:
-        with self.state_file.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        # Replaced whole: a save running at the same moment must never read it half written.
+        target = self.state_file.resolve()
+        temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        except PermissionError:  # the file may be writable where its folder is not
+            self.state_file.write_text(text, encoding="utf-8")
+        else:
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as out:
+                    out.write(text)
+                os.replace(temp, target)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    temp.unlink()
+                raise
         self._harden_permissions()
 
+    @contextlib.contextmanager
+    def _updating(self) -> Iterator[Dict[str, object]]:
+        """The state to change, saved at the end of the block. Locked, so
+        simultaneous updates do not drop each other's change."""
+        try:
+            handle = open(self.state_file.with_name(self.state_file.name + ".lock"), "a")
+        except OSError:  # a folder we cannot write to: update without the lock
+            handle = None
+        try:
+            with _note_lock(handle) if handle else contextlib.nullcontext():
+                data = self.load()
+                yield data
+                self.save(data)
+        finally:
+            if handle:
+                handle.close()
+
     def set_vault(self, vault_path: Path, workspace: Optional[Path]) -> Dict[str, object]:
-        data = self.load()
         normalized_vault = str(vault_path.resolve())
-        if workspace is not None:
-            key = normalize_workspace(workspace)
-            data["workspace_vaults"][key] = normalized_vault  # type: ignore[index]
-        if not data.get("default_vault_path"):
-            data["default_vault_path"] = normalized_vault
-        self.save(data)
+        with self._updating() as data:
+            if workspace is not None:
+                key = normalize_workspace(workspace)
+                data["workspace_vaults"][key] = normalized_vault  # type: ignore[index]
+            if not data.get("default_vault_path"):
+                data["default_vault_path"] = normalized_vault
         return data
 
     def resolve_vault(self, workspace: Optional[Path]) -> str:
@@ -294,33 +324,23 @@ class ConfigStore:
     def set_search_ranker(self, ranker: str) -> None:
         if ranker not in ("local", "auto", "jev"):
             raise ValueError(f"Invalid search ranker: {ranker}")
-        data = self.load()
-        data["search_ranker"] = ranker
-        self.save(data)
+        with self._updating() as data:
+            data["search_ranker"] = ranker
 
     def set_audit_every_runs(self, runs: int) -> None:
-        data = self.load()
-        data["audit_every_runs"] = max(0, runs)
-        self.save(data)
+        with self._updating() as data:
+            data["audit_every_runs"] = max(0, runs)
 
     def bump_run_counter(self, workspace: Path, project_slug: str) -> int:
-        data = self.load()
-        counters: Dict[str, int] = data.get("run_counters", {})  # type: ignore[assignment]
         key = self._counter_key(workspace, project_slug)
-        next_value = int(counters.get(key, 0)) + 1
-        counters[key] = next_value
-        data["run_counters"] = counters
-        self.save(data)
-        return next_value
+        with self._updating() as data:
+            counters: Dict[str, int] = data["run_counters"]  # type: ignore[assignment]
+            counters[key] = int(counters.get(key, 0)) + 1
+        return counters[key]
 
     def reset_run_counter(self, workspace: Path, project_slug: str) -> None:
-        data = self.load()
-        counters: Dict[str, int] = data.get("run_counters", {})  # type: ignore[assignment]
-        key = self._counter_key(workspace, project_slug)
-        if key in counters:
-            del counters[key]
-            data["run_counters"] = counters
-            self.save(data)
+        with self._updating() as data:
+            data["run_counters"].pop(self._counter_key(workspace, project_slug), None)  # type: ignore[attr-defined]
 
     @staticmethod
     def _counter_key(workspace: Path, project_slug: str) -> str:
@@ -3287,6 +3307,12 @@ def _is_compaction_note(front: str) -> bool:
 _FALLBACK_SUMMARY = "Recent requests before compaction:"
 
 
+def _would_lose_summary(summary: str, note_text: str) -> bool:
+    """True if ``summary`` is only a fallback list and the note holds a real summary."""
+    return (summary.strip().startswith(_FALLBACK_SUMMARY)
+            and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in note_text)
+
+
 def _compaction_target(runs_dir: Path, session: str, summary: str = "",
                        now: Optional[datetime] = None) -> Optional[Path]:
     """Today's compaction note of this session that ``summary`` may replace, or None.
@@ -3307,7 +3333,7 @@ def _compaction_target(runs_dir: Path, session: str, summary: str = "",
         found = _FRONT_SESSION_RE.search(front)
         if not found or found.group(1).strip() != session or not _is_compaction_note(front):
             continue
-        if summary.strip().startswith(_FALLBACK_SUMMARY) and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in text:
+        if _would_lose_summary(summary, text):
             continue
         return note
     return None
@@ -3321,6 +3347,9 @@ def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
     title = args.title.strip()
 
     def transform(body: str) -> Tuple[str, int]:
+        # Again, now under the lock: a real summary may have landed since the note was picked.
+        if _would_lose_summary(args.summary, body):
+            return body, 0
         old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
         summary = re.search(r"^## Summary\n.*(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
         if not old_title or not summary:

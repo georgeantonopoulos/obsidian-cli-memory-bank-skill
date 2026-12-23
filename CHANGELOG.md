@@ -4,7 +4,14 @@
 
 - **Two saves with the same title in the same minute are both kept.** The
   second one was reported as recorded but never written, because its note had
-  the same file name. This also holds for sessions saving at the same moment.
+  the same file name. This also holds for sessions saving at the same moment,
+  which could also crash on the settings file while another save rewrote it.
+
+- **Secrets are redacted before text is cut to length.** A key that crossed the
+  cut in a reply or a compaction summary left its first half in the note.
+
+- **Text that starts with a dash no longer loses the note.** The hooks passed
+  it to `record-run` in a form that read as an option.
 
 - **One compaction note per session per day.** Every compaction left its own
   run note, though each summary restates the session so far; in one busy vault
@@ -12,7 +19,7 @@
   same day now replaces the summary in the session's note and keeps the earlier
   titles as a list. Compaction notes and ordinary notes no longer merge into
   each other. The list of recent requests saved when no summary is found never
-  replaces a real summary. `--no-merge` still forces a new note.
+  replaces a real summary; it gets a note of its own. `--no-merge` still forces a new note.
 
 - **Compaction summaries without colons are read by section.** Claude Code now
   often writes `1. **Primary Request and Intent**` or `## 1. ...` with no colon,

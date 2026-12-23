@@ -163,7 +163,7 @@ def main() -> int:
         workspace, project,
         title=title or fallback_title,
         prompt=prompt or "No user prompt captured.",
-        summary=truncate(summary, 1500) or "No assistant summary captured.",
+        summary=truncate(redact_secrets(summary), 1500) or "No assistant summary captured.",
         actions=actions,
         tags=tags,
         session=session_id,

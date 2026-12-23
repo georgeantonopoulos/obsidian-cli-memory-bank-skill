@@ -1213,6 +1213,35 @@ class StopHookTests(unittest.TestCase):
                 stored = STOP._stored_prompt("x " * (lead // 2) + key, None)
                 self.assertNotIn("sk-a", stored)
 
+    def test_a_key_across_the_reply_cut_is_redacted_first(self) -> None:
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "fix the export"}}
+        for lead in range(1440, 1500, 7):
+            with self.subTest(lead=lead):
+                kwargs = self._titled(start, "word " * (lead // 5) + "0a1b2c3d" * 8)
+                self.assertNotIn("0a1b2c", kwargs["summary"])
+
+    def test_a_key_across_a_section_cut_is_redacted_first(self) -> None:
+        for lead in range(640, 700, 7):
+            with self.subTest(lead=lead):
+                _, digest = COMMON.digest_compact_summary(
+                    "Summary:\n1. Primary Request and Intent:\n" + "word " * (lead // 5) + "0a1b2c3d" * 8
+                    + "\n2. Current Work:\nFixing the export hook.")
+                self.assertNotIn("0a1b2c", digest)
+                self.assertIn("Fixing the export hook.", digest)
+
+    def test_redacting_twice_changes_nothing(self) -> None:
+        once = COMMON.redact_secrets("password: hunter22222 then run tests")
+        self.assertEqual(once, "password: [redacted secret] then run tests")
+        self.assertEqual(COMMON.redact_secrets(once), once)
+
+    def test_text_starting_with_a_dash_is_not_read_as_an_option(self) -> None:
+        with patch.object(COMMON.subprocess, "run") as run:
+            COMMON.record_run("/w", "demo", title="--t", prompt="--force", summary="- s", actions="-a",
+                              tags="x", decisions="--force")
+        cmd = run.call_args.args[0]
+        for part in ("--title=--t", "--prompt=--force", "--summary=- s", "--actions=-a", "--decisions=--force"):
+            self.assertIn(part, cmd)
+
     def test_typed_prompts_are_not_cut(self) -> None:
         body = "please check the export " * 60
         start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": body}}
