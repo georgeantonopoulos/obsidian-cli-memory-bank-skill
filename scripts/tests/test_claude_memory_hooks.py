@@ -1249,7 +1249,9 @@ class StopHookTests(unittest.TestCase):
             with self.subTest(reply=reply[:30]):
                 self.assertEqual(COMMON.reply_title(reply), "The export now keeps every frame.")
         for reply in ("The old hook is still running twice per turn. Fix is in.",
-                      "The tests are running faster now that the cache is shared."):
+                      "The tests are running faster now that the cache is shared.",
+                      "The fix is in and the full test suite is running. Nothing else changed today.",
+                      "The full suite is running. Once it's green I'll commit and push."):
             with self.subTest(reply=reply[:30]):
                 self.assertEqual(COMMON.reply_title(reply).split(".")[0], reply.split(".")[0])
         self.assertEqual(COMMON.reply_title("The full test suite is running."), "The full test suite is running.")

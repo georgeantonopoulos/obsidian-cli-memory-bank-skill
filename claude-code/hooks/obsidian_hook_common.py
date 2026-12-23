@@ -319,13 +319,19 @@ def is_progress_reply(reply: str) -> bool:
 
 
 # "The full suite is running." opens many replies that go on to say what
-# changed. It is out of date within minutes, so a later sentence titles the note.
+# changed. It is out of date within minutes, so a later sentence titles the
+# note. The whole sentence must be status: "The fix is in and the suite is
+# running" names the work, so it stays.
 _STATUS_SENTENCE_RE = re.compile(
-    r"(?:(?:I['’]m|I am|now|still) )*waiting (?:on|for)\b"
-    r"|(?:the|both|my|all)\b[^.;:]{0,60}?\b(?:tests?|suite|builds?|CI|reviews?|reviewers?|checks?|runs?|"
-    r"lint|proofs?|renders?|download|jobs?|agents?)\b[^.;:]{0,30}?"
-    r"\b(?:is|are) (?:still |now |both |all )?(?:running|building|going)\b",
+    r"(?:(?:(?:I['’]m|I am|now|still) )*waiting (?:on|for)\b[^,;:]{0,80}"
+    r"|(?:the|both|my|all)\b(?:(?! (?:is|are|and)\b)[^.;:,]){0,60}?\b(?:tests?|suite|builds?|CI|reviews?|reviewers?|"
+    r"checks?|runs?|lint|proofs?|renders?|download|jobs?|agents?)\b(?:(?! (?:is|are)\b)[^.;:,]){0,30}?"
+    r" (?:is|are) (?:still |now |both |all )*(?:running|building|going)"
+    r"(?: (?:now|again|in the background|on [\w-]+(?: [\w-]+){0,2}))*)[.:]?",
     re.IGNORECASE)
+# What happens next is no title either; if nothing else follows, the opening stays.
+_PLAN_SENTENCE_RE = re.compile(
+    r"(?:once|when|after that|next|then|I['’]ll|I will|each one|nothing (?:needs|is needed))\b", re.IGNORECASE)
 
 
 def reply_title(reply: str) -> str:
@@ -334,10 +340,13 @@ def reply_title(reply: str) -> str:
     Replies lead with the outcome, so that is the opening sentence, unless it
     only says that work is still running and a later one says more.
     """
-    first = ""
-    for title in _title_sentences(reply):
-        first = first or title
-        if not _STATUS_SENTENCE_RE.match(title) and not _WAITING_SENTENCE_RE.match(title):
+    titles = _title_sentences(reply)
+    first = next(titles, "")
+    if not _STATUS_SENTENCE_RE.fullmatch(first):
+        return first
+    for title in titles:
+        if not any(r.fullmatch(title) for r in (_STATUS_SENTENCE_RE, _WAITING_SENTENCE_RE)) \
+                and not _PLAN_SENTENCE_RE.match(title):
             return title
     return first
 
@@ -358,7 +367,7 @@ def _title_sentences(reply: str) -> Iterator[str]:
         sentences = _SENTENCE_END_RE.split(text)
         while sentences:
             title = sentences.pop(0)
-            if len(title) < 20 and sentences and not _STATUS_SENTENCE_RE.match(title):
+            if len(title) < 20 and sentences and not _STATUS_SENTENCE_RE.fullmatch(title):
                 title = f"{title} {sentences.pop(0)}"
             # A heading or "(quiet)" says nothing: try the next one, else the
             # caller keeps its own title.
