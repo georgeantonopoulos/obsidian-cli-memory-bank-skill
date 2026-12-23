@@ -730,7 +730,7 @@ def _search(project: str | None, query: str, intent: str, workspace: str, env: d
     try:
         result = subprocess.run(
             [obmem_bin(), "search", *scope, "--query", query,
-             "--intent", intent, "--min-jev", f"{_jev_min():.2f}",
+             "--intent=" + intent, "--min-jev", f"{_jev_min():.2f}",
              "--limit", str(_CANDIDATE_LIMIT), "--workspace", workspace],
             text=True, capture_output=True, check=False, timeout=_SEARCH_TIMEOUT, env=env,
         )

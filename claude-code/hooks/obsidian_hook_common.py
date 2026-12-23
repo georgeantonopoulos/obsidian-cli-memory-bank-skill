@@ -106,10 +106,10 @@ _SECRET_PATTERNS = (
     ),
     # Authorization headers
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{16,}=*"),
-    # key=value / key: value where the key names a secret
+    # key=value / key: value / "key": "value" (JSON, also escaped) where the key names a secret
     re.compile(
         r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|token|secret|passw(?:or)?d|credential)[A-Za-z0-9_]*)"
-        r"(\s*[=:]\s*)(?!\[redacted)[\"']?[^\s\"']{8,}[\"']?"
+        r"(\\?[\"']?\s*[=:]\s*)(?!\\?[\"']?\[redacted)\\?[\"']?[^\s\"']{8,}[\"']?"
     ),
     # Long opaque tokens: 32+ chars mixing letters and digits (hex digests, JWT parts,
     # keys). Hyphens are excluded so dated note slugs and UUIDs survive.

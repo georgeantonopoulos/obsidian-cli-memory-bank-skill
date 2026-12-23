@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import math
@@ -257,18 +258,16 @@ class ConfigStore:
         target = self.state_file.resolve()
         temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        except PermissionError:  # the file may be writable where its folder is not
-            self.state_file.write_text(text, encoding="utf-8")
-        else:
-            try:
-                with os.fdopen(handle, "w", encoding="utf-8") as out:
-                    out.write(text)
-                os.replace(temp, target)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    temp.unlink()
-                raise
+            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
+                out.write(text)
+            os.replace(temp, target)
+        except PermissionError:
+            # The folder is read-only, or (Windows) another process has the file
+            # open and it cannot be replaced: write in place.
+            target.write_text(text, encoding="utf-8")
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
         self._harden_permissions()
 
     @contextlib.contextmanager
@@ -2677,7 +2676,8 @@ def _link_key(target: str) -> str:
 
 
 class _note_lock:
-    """Exclusive advisory lock on an open note (no-op where fcntl is missing).
+    """Exclusive advisory lock on an open note (no-op where fcntl is missing or
+    the file system has no locks, as on some network drives).
 
     Taken by ``append_file`` and by link rewrites during compaction. Other
     obmem writers (Related-link weaving, index line edits) and other programs
@@ -2686,14 +2686,20 @@ class _note_lock:
 
     def __init__(self, handle) -> None:
         self.handle = handle
+        self.locked = False
 
     def __enter__(self) -> "_note_lock":
         if fcntl is not None:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+                self.locked = True
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS):
+                    raise
         return self
 
     def __exit__(self, *exc) -> None:
-        if fcntl is not None:
+        if self.locked:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
 
 

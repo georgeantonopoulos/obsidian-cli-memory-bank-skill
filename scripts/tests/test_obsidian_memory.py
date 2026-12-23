@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -310,6 +311,16 @@ class ObsidianMemoryTests(unittest.TestCase):
             self.assertEqual(obsidian_memory.ConfigStore(state).bump_run_counter(Path(tmp), "demo"), 81)
             self.assertEqual(state.stat().st_mode & 0o777, 0o600)
             self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+    def test_state_is_saved_where_replacing_or_locking_is_refused(self) -> None:
+        for module, name, error in ((os, "replace", PermissionError(13, "in use")),
+                                    (obsidian_memory.fcntl, "flock", OSError(errno.ENOTSUP, "no locks"))):
+            with self.subTest(refused=name), tempfile.TemporaryDirectory() as tmp:
+                store = obsidian_memory.ConfigStore(Path(tmp) / "state.json")
+                with patch.object(module, name, side_effect=error):
+                    store.set_audit_every_runs(9)
+                self.assertEqual(store.get_audit_every_runs(), 9)
+                self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
 
     def test_state_file_behind_a_link_stays_a_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

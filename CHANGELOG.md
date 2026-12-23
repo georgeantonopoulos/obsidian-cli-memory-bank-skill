@@ -10,8 +10,11 @@
 - **Secrets are redacted before text is cut to length.** A key that crossed the
   cut in a reply or a compaction summary left its first half in the note.
 
-- **Text that starts with a dash no longer loses the note.** The hooks passed
-  it to `record-run` in a form that read as an option.
+- **Secrets in JSON are redacted.** `"password": "..."` was saved as it was,
+  because of the quote after the name.
+
+- **Text that starts with a dash no longer loses the note or the search.** The
+  hooks passed it to `obmem` in a form that read as an option.
 
 - **One compaction note per session per day.** Every compaction left its own
   run note, though each summary restates the session so far; in one busy vault

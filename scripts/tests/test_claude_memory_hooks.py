@@ -744,6 +744,13 @@ Progress uses measured counts.
                 self.assertEqual(self._searches_for(prompt), [])
         self.assertEqual(len(self._searches_for("Why do the export render settings reset?")), 2)
 
+    def test_a_prompt_starting_with_a_dash_still_searches(self) -> None:
+        searches = self._searches_for("--limit=abc why do the export render settings reset?")
+        self.assertEqual(len(searches), 2)
+        for search in searches:
+            self.assertTrue(any(part.startswith("--intent=--limit=abc") for part in search), search)
+            self.assertFalse(search[search.index("--query") + 1].startswith("-"))
+
     def test_a_dropped_name_is_kept_when_one_topic_word_is_left(self) -> None:
         # The project ("demo") and a listed name are dropped while other words
         # remain, but put back when only one topic word would be searched.
@@ -1233,6 +1240,16 @@ class StopHookTests(unittest.TestCase):
         once = COMMON.redact_secrets("password: hunter22222 then run tests")
         self.assertEqual(once, "password: [redacted secret] then run tests")
         self.assertEqual(COMMON.redact_secrets(once), once)
+        quoted = COMMON.redact_secrets('api_key="sk-ant-' + "a1B2c3D4" * 4 + '" next')
+        self.assertEqual(quoted, 'api_key="[redacted secret]" next')
+
+    def test_json_secrets_are_redacted(self) -> None:
+        for text in ('{"password": "hunter22222"}', "{'db_password':'hunter22222'}",
+                     r'"{\"password\": \"hunter22222\"}"', 'password="hunter22222"'):
+            with self.subTest(text=text):
+                self.assertNotIn("hunter", COMMON.redact_secrets(text))
+        for text in ('"token": 12', '{"title": "password reset page"}', "the token: it expires"):
+            self.assertEqual(COMMON.redact_secrets(text), text)
 
     def test_text_starting_with_a_dash_is_not_read_as_an_option(self) -> None:
         with patch.object(COMMON.subprocess, "run") as run:
