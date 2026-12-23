@@ -420,6 +420,29 @@ def _is_review_question(prompt: str) -> bool:
     return any(pattern.search(prompt) for pattern in _REVIEW_RES)
 
 
+def _newest_runs(paths):
+    """Yield (``YYYY-MM-DD-HHMM``, path) for run notes, newest first.
+
+    A compaction note rewritten later the same day keeps its first file name, so
+    the time comes from ``created:`` when that is later. Only within one day:
+    headers are read a day at a time, for the days the caller gets to.
+    """
+    days: dict[str, list[tuple[str, Path]]] = {}
+    for path in paths:
+        stamp = _RUN_STAMP_RE.match(path.name)
+        if stamp and not _MEMORY_COPY_RE.search(path.name):
+            days.setdefault(stamp.group(1)[:10], []).append((stamp.group(1), path))
+    for day in sorted(days, reverse=True):
+        runs = []
+        for stamp, path in days[day]:
+            try:
+                created = datetime.fromisoformat(_note_meta(path).get("created", "")).strftime("%Y-%m-%d-%H%M")
+            except ValueError:
+                created = ""
+            runs.append((max(stamp, created) if created.startswith(day) else stamp, path))
+        yield from sorted(runs, key=lambda run: (run[0], run[1].name), reverse=True)
+
+
 def _project_overview(vault: Path, project: str) -> str:
     """The project's summary, newest open questions and newest sessions, or ""
     when the project has no memory folder."""
@@ -445,11 +468,8 @@ def _project_overview(vault: Path, project: str) -> str:
     questions = [line for line in lines if line.startswith("- [[")][-_OVERVIEW_QUESTIONS:]
     if questions:
         parts.append("Open Questions.md, newest last:\n" + redact_secrets("\n".join(questions)))
-    runs = sorted((path for path in (folder / "Runs").glob("*.md")
-                   if _RUN_STAMP_RE.match(path.name) and not _MEMORY_COPY_RE.search(path.name)),
-                  key=lambda path: path.name, reverse=True)
     titles: list[str] = []
-    for path in runs:
+    for _stamp, path in _newest_runs((folder / "Runs").glob("*.md")):
         if len(titles) >= _OVERVIEW_RUNS:
             break
         title = truncate(redact_secrets(_note_title(path) or path.stem), 90)
@@ -468,18 +488,12 @@ def _recent_sessions(vault: Path, limit: int = _RECENT_LIMIT) -> list[tuple[str,
     A session logs one note per turn under the same title, so repeats collapse
     to their newest turn.
     """
-    runs: list[tuple[str, Path]] = []
-    for path in (vault / "Project Memory").glob("*/Runs/*.md"):
-        stamp = _RUN_STAMP_RE.match(path.name)
-        if stamp and not _MEMORY_COPY_RE.search(path.name):
-            runs.append((stamp.group(1), path))
-    runs.sort(key=lambda item: item[0], reverse=True)
     sessions: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for stamp, path in runs:
+    for stamp, path in _newest_runs((vault / "Project Memory").glob("*/Runs/*.md")):
         if len(sessions) >= limit:
             break
-        title = _note_title(path) or path.stem[len(stamp) + 1:]
+        title = _note_title(path) or _RUN_STAMP_RE.sub("", path.stem)
         key = (path.parts[-3], title)
         if key in seen:
             continue
@@ -492,13 +506,11 @@ def _recent_sessions(vault: Path, limit: int = _RECENT_LIMIT) -> list[tuple[str,
 def _recent_projects(vault: Path, limit: int = _RECENT_LIMIT) -> list[tuple[str, str]]:
     """Projects by their newest session: (date, project)."""
     latest: dict[str, str] = {}
-    for path in (vault / "Project Memory").glob("*/Runs/*.md"):
-        stamp = _RUN_STAMP_RE.match(path.name)
-        if stamp and not _MEMORY_COPY_RE.search(path.name):
-            project = path.parts[-3]
-            latest[project] = max(latest.get(project, ""), stamp.group(1))
-    ranked = sorted(latest.items(), key=lambda item: item[1], reverse=True)[:limit]
-    return [(stamp[:10], project) for project, stamp in ranked]
+    for stamp, path in _newest_runs((vault / "Project Memory").glob("*/Runs/*.md")):
+        if len(latest) >= limit:
+            break
+        latest.setdefault(path.parts[-3], stamp[:10])
+    return [(day, project) for project, day in latest.items()]
 
 
 def _note_title(path: Path) -> str:

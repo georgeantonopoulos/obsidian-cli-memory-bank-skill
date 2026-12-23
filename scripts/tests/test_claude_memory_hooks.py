@@ -362,6 +362,34 @@ class ClaudePrePromptHookTests(unittest.TestCase):
             self.assertEqual(context.count("New thing"), 1)
             self.assertEqual(context.count("Middle"), 1)
 
+    def test_a_rewritten_compaction_note_counts_from_its_last_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            memory = vault / "Project Memory"
+
+            def note(rel: str, created: str, title: str) -> None:
+                path = memory / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'---\ntitle: "{title}"\ncreated: "{created}"\n---\n# {title}\n', encoding="utf-8")
+
+            note("alpha/Runs/2026-06-03-0900-first.md", "2026-06-03T18:00:00+02:00", "Evening work")
+            note("alpha/Runs/2026-06-03-1200-noon.md", "2026-06-03T12:00:00+02:00", "Noon work")
+            note("beta/Runs/2026-06-03-1500-tea.md", "2026-06-03T15:00:00+02:00", "Tea work")
+            # A date from another day, or none that reads, leaves the file name in charge.
+            note("beta/Runs/2026-06-02-1000-old.md", "2026-06-05T10:00:00+02:00", "Copied note")
+            note("beta/Runs/2026-06-02-0900-odd.md", "soon", "Odd note")
+            (memory / "alpha" / "Current Memory.md").write_text("# Current Memory\n\n- A fact.\n", encoding="utf-8")
+
+            self.assertEqual(HOOK._recent_sessions(vault), [
+                ("2026-06-03 18:00", "alpha", "Evening work"), ("2026-06-03 15:00", "beta", "Tea work"),
+                ("2026-06-03 12:00", "alpha", "Noon work"), ("2026-06-02 10:00", "beta", "Copied note"),
+                ("2026-06-02 09:00", "beta", "Odd note")])
+            self.assertEqual(HOOK._recent_projects(vault), [("2026-06-03", "alpha"), ("2026-06-03", "beta")])
+            with patch.object(HOOK, "_OVERVIEW_RUNS", 1):
+                overview = HOOK._project_overview(vault, "alpha")
+            self.assertIn("Evening work", overview)
+            self.assertNotIn("Noon work", overview)
+
     def test_review_questions_are_recognised(self) -> None:
         for prompt in ("What should I work on next?", "what's left?", "Review this app",
                        "what are the priorities", "where are we with the project?",
