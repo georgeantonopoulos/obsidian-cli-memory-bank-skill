@@ -30,6 +30,7 @@ from obsidian_hook_common import (  # noqa: E402
     only_ignored_edits,
     read_payload,
     recent_prompts,
+    redact_secrets,
     record_run,
     reply_title,
     session_id_from,
@@ -66,14 +67,17 @@ _CONTINUED_PREFIX = "This session is being continued from a previous conversatio
 
 
 def _stored_prompt(prompt: str, transcript_path: object) -> str:
-    """What the note keeps as the prompt when no one typed it."""
+    """What the note keeps as the prompt when no one typed it.
+
+    Redacted before the cut: half a key no longer looks like one.
+    """
     if not prompt.startswith(_CONTINUED_PREFIX):
-        return truncate(prompt, _WRAPPER_PROMPT_CHARS)
+        return truncate(redact_secrets(prompt), _WRAPPER_PROMPT_CHARS)
     typed = recent_prompts(transcript_path, limit=20) if isinstance(transcript_path, str) else []
     for text in reversed(typed):
         text = " ".join(strip_reminders(text).split())
         if text and not is_wrapper_prompt(text) and not is_answer_prompt(text) and not answered_question(text):
-            return "Continued after a compaction. Last request: " + truncate(text, _WRAPPER_PROMPT_CHARS)
+            return "Continued after a compaction. Last request: " + truncate(redact_secrets(text), _WRAPPER_PROMPT_CHARS)
     return "Continued after a compaction."
 
 

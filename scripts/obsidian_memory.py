@@ -663,6 +663,20 @@ class ObsidianCLI:
         lines.extend(f"- {path}" for path in backlinks)
         return "\n".join(lines)
 
+    def create_new(self, relative_path: Path, content: str) -> bool:
+        """Write a note only if the name is free; False if another writer has it."""
+        if self.dry_run:
+            print(self.write_file(relative_path, content, overwrite=False))
+            return True
+        absolute = self.vault_path / relative_path
+        absolute.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(absolute, "x", encoding="utf-8") as handle:
+                handle.write(content)
+        except FileExistsError:
+            return False
+        return True
+
     def ensure_note(self, relative_path: Path, content: str) -> str:
         absolute = self.vault_path / relative_path
         if absolute.exists():
@@ -3269,8 +3283,15 @@ def _is_compaction_note(front: str) -> bool:
     return _COMPACTION_TAGS <= set(re.findall(r'^\s*- "?([\w-]+)"?\s*$', front, re.MULTILINE))
 
 
-def _compaction_target(runs_dir: Path, session: str, now: Optional[datetime] = None) -> Optional[Path]:
-    """Today's compaction note of this session, or None.
+# How the SessionStart hook opens the list it saves when it finds no summary.
+_FALLBACK_SUMMARY = "Recent requests before compaction:"
+
+
+def _compaction_target(runs_dir: Path, session: str, summary: str = "",
+                       now: Optional[datetime] = None) -> Optional[Path]:
+    """Today's compaction note of this session that ``summary`` may replace, or None.
+
+    A fallback list of requests never replaces a real summary.
 
     Each compaction summary restates the session so far, so a long session
     otherwise leaves dozens of near-copies a day that crowd out other notes."""
@@ -3284,8 +3305,11 @@ def _compaction_target(runs_dir: Path, session: str, now: Optional[datetime] = N
             continue
         front = text.split("\n---", 1)[0] if text.startswith("---") else ""
         found = _FRONT_SESSION_RE.search(front)
-        if found and found.group(1).strip() == session and _is_compaction_note(front):
-            return note
+        if not found or found.group(1).strip() != session or not _is_compaction_note(front):
+            continue
+        if summary.strip().startswith(_FALLBACK_SUMMARY) and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in text:
+            continue
+        return note
     return None
 
 
@@ -3298,7 +3322,7 @@ def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
 
     def transform(body: str) -> Tuple[str, int]:
         old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
-        summary = re.search(r"^## Summary\n.*?(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
+        summary = re.search(r"^## Summary\n.*(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
         if not old_title or not summary:
             return body, 0
         body = body[:summary.start()] + f"## Summary\n{args.summary.strip()}\n\n" + body[summary.end():]
@@ -3310,9 +3334,11 @@ def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
             body = re.sub(rf"^{field}:.*$", lambda _m: f"{field}: {value}", body, count=1, flags=re.MULTILINE)
         earlier = f"- Until {datetime.now().strftime('%H:%M')}: {old_title.group(1).strip()}"
         body = body.rstrip("\n")
-        if _EARLIER_HEADING in body:
-            head, rest = body.split(_EARLIER_HEADING, 1)
-            body = f"{head}{_EARLIER_HEADING}\n{earlier}\n{rest.lstrip(chr(10))}"
+        # The last one, below the actions: a summary can quote the heading.
+        heading = body.rfind(f"\n{_EARLIER_HEADING}\n")
+        if heading > body.rfind("\n## Actions Taken\n"):
+            at = heading + len(_EARLIER_HEADING) + 2
+            body = f"{body[:at]}{earlier}\n{body[at:]}"
         else:
             body += f"\n\n{_EARLIER_HEADING}\n{earlier}"
         return body + "\n", 1
@@ -3356,8 +3382,9 @@ def cmd_record_run(args: argparse.Namespace) -> None:
             setattr(args, field, _without_dead_links(value, notes))
 
     compaction = _COMPACTION_TAGS <= set(parse_tags(args.tags))
-    if compaction and not getattr(args, "no_merge", False):
-        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""))
+    if compaction and not getattr(args, "no_merge", False) and not (
+            _has_content(args.decisions) or _has_content(args.questions)):
+        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""), args.summary)
         if earlier is not None:
             note = earlier.relative_to(vault_path)
             if cli.dry_run:
@@ -3367,7 +3394,7 @@ def cmd_record_run(args: argparse.Namespace) -> None:
                 print(f"Recorded run note: {note.as_posix()}")
                 print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
                 return
-    elif not getattr(args, "no_merge", False):
+    elif not compaction and not getattr(args, "no_merge", False):
         target = _merge_target(vault_path / paths.runs_dir,
                                _run_extra(args).get("session", ""), args.summary)
         if target is not None:
@@ -3388,12 +3415,6 @@ def cmd_record_run(args: argparse.Namespace) -> None:
     run_slug = slugify(args.title) or "run"
     timestamp = datetime.now().strftime("%Y-%m-%d-%H%M")
     run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}.md"
-    copy = 2
-    # ensure_note leaves an existing note alone, so a second save with the same
-    # title within the minute would be reported as recorded but lost.
-    while (vault_path / run_note_path).exists():
-        run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}-{copy}.md"
-        copy += 1
     run_tags = parse_tags(args.tags) + [paths.project_slug, "run"]
     frontmatter = build_frontmatter(
         note_type="run",
@@ -3427,7 +3448,12 @@ def cmd_record_run(args: argparse.Namespace) -> None:
         + (["", "## Decisions", args.decisions.strip()] if _has_content(args.decisions) else [])
         + (["", "## Open Questions", args.questions.strip()] if _has_content(args.questions) else [])
     )
-    cli.ensure_note(run_note_path, run_note)
+    # Another save with this title in the same minute, maybe from a session
+    # saving right now, has the name: take the next one instead of losing a note.
+    copy = 2
+    while not cli.create_new(run_note_path, run_note):
+        run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}-{copy}.md"
+        copy += 1
     index_line = f"- {_wikilink(run_note_path)}: {_brief(args.summary, _INDEX_BRIEF_CHARS)}"
     cli.append(paths.run_log, index_line)
     cli.append(paths.moc, index_line)

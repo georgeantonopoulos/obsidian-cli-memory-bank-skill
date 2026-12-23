@@ -532,9 +532,11 @@ def _user_prompt_text(entry: Dict[str, Any]) -> str:
 
 
 def recent_prompts(transcript_path: str, limit: int = 5) -> List[str]:
-    # A compaction summary is stored as a user entry but is not a request.
-    entries = [e for e in _load_transcript(transcript_path) if not e.get("isCompactSummary")]
-    prompts = [p for p in map(_user_prompt_text, entries) if p]
+    # A compaction summary, an interrupt marker and another session's message are
+    # stored as user entries but are not requests.
+    entries = [e for e in _load_transcript(transcript_path) if not e.get("isCompactSummary") and _is_typed(e)]
+    prompts = [p for p in map(_user_prompt_text, entries)
+               if p and not p.startswith("[Request interrupted") and not _PEER_WRAPPER_RE.match(p)]
     return prompts[-limit:]
 
 

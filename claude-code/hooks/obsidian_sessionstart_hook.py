@@ -36,6 +36,7 @@ from obsidian_hook_common import (  # noqa: E402
     obmem_bin,
     read_payload,
     recent_prompts,
+    redact_secrets,
     record_run,
     truncate,
 )
@@ -86,7 +87,7 @@ def save_compaction_note(payload: dict, workspace: str, project: str) -> None:
         prompts = recent_prompts(path, limit=5)
         if not prompts:
             return
-        digest = "Recent requests before compaction:\n" + "\n".join(f"- {truncate(p, 500)}" for p in prompts)
+        digest = "Recent requests before compaction:\n" + "\n".join(f"- {truncate(redact_secrets(p), 500)}" for p in prompts)
     result = record_run(
         workspace, project,
         title=f"Compaction: {topic}" if topic else f"Compaction summary: {project}",

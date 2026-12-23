@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -238,6 +239,49 @@ class ObsidianMemoryTests(unittest.TestCase):
             self.assertLess(earlier.index('"second" topic'), earlier.index("first topic"))
             for index in ("Run Log.md", "MOC.md"):
                 self.assertEqual((vault / "Project Memory/demo" / index).read_text().count(f"{runs[0].stem}|"), 1)
+
+    def test_fallback_list_never_replaces_a_compaction_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            fallback = "Recent requests before compaction:\n- "
+            self._compaction(vault, "Compaction: export", "The full state of the work.")
+            self._compaction(vault, "Compaction summary: demo", fallback + "fix one")
+            self._compaction(vault, "Compaction summary: demo", fallback + "fix two")
+            texts = sorted(p.read_text() for p in runs.glob("*.md"))
+            self.assertEqual(len(texts), 2)
+            self.assertIn("The full state of the work.", "".join(texts))
+            self.assertIn("- fix two", "".join(texts))
+            self.assertNotIn("- fix one", "".join(texts))
+
+    def test_summary_quoting_the_note_headings_is_replaced_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            quoting = "Added a list.\n## Earlier Compactions\n- quoted\n## Actions Taken\nquoted too"
+            self._compaction(vault, "Compaction: one", quoting)
+            self._compaction(vault, "Compaction: two", quoting)
+            self._compaction(vault, "Compaction: three", "Plain.")
+            text = next((vault / "Project Memory/demo/Runs").glob("*.md")).read_text()
+            self.assertNotIn("quoted", text)
+            earlier = text.split("## Actions Taken\na\n")[1]
+            self.assertEqual(earlier.count("## Earlier Compactions"), 1)
+            self.assertLess(earlier.index("Compaction: two"), earlier.index("Compaction: one"))
+
+    def test_compaction_save_with_a_decision_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._compaction(vault, "Compaction: one", "State one.")
+            self._compaction(vault, "Compaction: two", "State two.", "--decisions", "Keep both formats.")
+            self.assertIn("Keep both formats.", (vault / "Project Memory/demo/Decisions.md").read_text())
+
+    def test_simultaneous_saves_with_one_title_are_all_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = obsidian_memory.ObsidianCLI(vault_path=Path(tmp), dry_run=False)
+            note = Path("Runs/same.md")
+            with ThreadPoolExecutor(8) as pool:
+                won = list(pool.map(lambda i: cli.create_new(note, f"save {i}"), range(40)))
+            self.assertEqual(won.count(True), 1)
+            self.assertEqual((Path(tmp) / note).read_text(), f"save {won.index(True)}")
 
     def test_compactions_of_other_sessions_and_days_keep_their_own_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

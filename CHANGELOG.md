@@ -4,14 +4,15 @@
 
 - **Two saves with the same title in the same minute are both kept.** The
   second one was reported as recorded but never written, because its note had
-  the same file name.
+  the same file name. This also holds for sessions saving at the same moment.
 
 - **One compaction note per session per day.** Every compaction left its own
   run note, though each summary restates the session so far; in one busy vault
   that was 1,342 notes in a month from 164 session-days. A later compaction the
   same day now replaces the summary in the session's note and keeps the earlier
   titles as a list. Compaction notes and ordinary notes no longer merge into
-  each other. `--no-merge` still forces a new note.
+  each other. The list of recent requests saved when no summary is found never
+  replaces a real summary. `--no-merge` still forces a new note.
 
 - **Compaction summaries without colons are read by section.** Claude Code now
   often writes `1. **Primary Request and Intent**` or `## 1. ...` with no colon,

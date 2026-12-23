@@ -1206,6 +1206,13 @@ class StopHookTests(unittest.TestCase):
         self.assertTrue(kwargs["prompt"].startswith("Message from Lead: please check"))
         self.assertLessEqual(len(kwargs["prompt"]), 520)
 
+    def test_a_key_across_the_cut_is_redacted_first(self) -> None:
+        key = "sk-" + "a1B2c3D4" * 5
+        for lead in range(470, 500):
+            with self.subTest(lead=lead):
+                stored = STOP._stored_prompt("x " * (lead // 2) + key, None)
+                self.assertNotIn("sk-a", stored)
+
     def test_typed_prompts_are_not_cut(self) -> None:
         body = "please check the export " * 60
         start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": body}}
@@ -1215,6 +1222,9 @@ class StopHookTests(unittest.TestCase):
         entries = [
             {"type": "user", "uuid": "u0", "origin": {"kind": "human"}, "message": {"content": "fix the export hook"}},
             {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "yes"}},
+            {"type": "user", "uuid": "p1", "origin": {"kind": "peer", "name": "Lead"}, "message": {"content": "hello there"}},
+            {"type": "user", "uuid": "p2", "message": {"content": "Another Claude session sent a message: status?"}},
+            {"type": "user", "uuid": "i1", "message": {"content": "[Request interrupted by user]"}},
             {"type": "system", "subtype": "compact_boundary"},
             {"type": "user", "uuid": "u2", "isCompactSummary": True, "message": {
                 "content": "This session is being continued from a previous conversation that ran out of context. "
