@@ -241,6 +241,24 @@ class ObsidianMemoryTests(unittest.TestCase):
             for index in ("Run Log.md", "MOC.md"):
                 self.assertEqual((vault / "Project Memory/demo" / index).read_text().count(f"{runs[0].stem}|"), 1)
 
+    def test_replacing_a_compaction_updates_every_line_that_describes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._record(vault, "--title", "Export fix", "--prompt", "p", "--summary", "Frames are counted.",
+                         "--actions", "a", session="s2")
+            other = next((vault / "Project Memory/demo/Runs").glob("*.md"))
+            self._compaction(vault, "Compaction: export", "Export is broken and needs repair.",
+                             "--related", other.stem)
+            places = [other, *(vault / "Project Memory/demo" / name for name in ("Run Log.md", "MOC.md"))]
+            for place in places:
+                self.assertIn("Export is broken", place.read_text(), place.name)
+            self._compaction(vault, "Compaction: export", r"Export is repaired \1 and verified.")
+            for place in places:
+                text = place.read_text()
+                self.assertNotIn("Export is broken", text, place.name)
+                self.assertEqual(text.count(r"Export is repaired \1 and verified."), 1, place.name)
+                self.assertIn("Frames are counted.", text, place.name)
+
     def test_fallback_list_never_replaces_a_compaction_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)

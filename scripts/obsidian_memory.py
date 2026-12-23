@@ -3381,6 +3381,29 @@ def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
     return bool(_rewrite_note(note, transform))
 
 
+def _refresh_descriptions(vault_path: Path, paths: NotePaths, note: Path) -> None:
+    """Make the lines that describe ``note`` elsewhere match its new summary:
+    Run Log, MOC, and the Related entry in each note it links to."""
+    link = _wikilink(note)
+
+    def refresh(target: Path, lead: str, limit: int) -> None:
+        def transform(body: str) -> Tuple[str, int]:
+            # Read under the lock, so the newest of two simultaneous saves wins.
+            brief = _brief(_section((vault_path / note).read_text(encoding="utf-8"), "Summary"), limit)
+            return re.subn(rf"^{re.escape(lead)}.*$", lambda _m: lead + brief, body, flags=re.MULTILINE)
+
+        _rewrite_note(vault_path / target, transform)
+
+    for index in (paths.run_log, paths.moc):
+        refresh(index, f"- {link}: ", _INDEX_BRIEF_CHARS)
+    try:
+        related = _section((vault_path / note).read_text(encoding="utf-8"), "Related")
+    except (OSError, UnicodeDecodeError):
+        return
+    for target in re.findall(r"^- \[\[([^\]|#]+)", related, re.MULTILINE):
+        refresh(Path(f"{target}.md"), f"- {link} — ", _RELATED_BRIEF_CHARS)
+
+
 def _merge_into_run(note: Path, args: argparse.Namespace) -> bool:
     """Add this save to ``note`` as a dated update; True if it was written."""
     stamp = datetime.now().strftime("%H:%M")
@@ -3426,6 +3449,7 @@ def cmd_record_run(args: argparse.Namespace) -> None:
                 print(f"[dry-run] would replace the summary in {note.as_posix()}")
                 return
             if _replace_compaction(earlier, args):
+                _refresh_descriptions(vault_path, paths, note)
                 print(f"Recorded run note: {note.as_posix()}")
                 print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
                 return
