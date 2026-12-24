@@ -42,7 +42,8 @@ def setUpModule() -> None:
     # Keep the user's own ~/.config/obmem/wrapper-prompts.txt out of the tests.
     global _WRAPPER_ENV
     tmp = tempfile.mkdtemp()
-    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
+    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt"),
+                                                      "OBMEM_ANSWER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
     _WRAPPER_ENV.start()
 
 
@@ -189,6 +190,28 @@ class ClaudeSessionStartHookTests(unittest.TestCase):
         self.assertIn("Primary request and intent: Fix the export hook properly.", digest)
         self.assertIn("1. Errors in the build: first item", digest)
         self.assertIn("Errors and fixes: - none", digest)
+
+    def test_section_headers_without_a_colon_are_read(self) -> None:
+        for head in ("{n}. **{name}**", "## {n}. {name}", "**{n}. {name}**", "{n}. {name}"):
+            with self.subTest(head=head):
+                text = "Summary:\n" + "\n".join(
+                    head.format(n=n, name=name) + "\n" + body for n, name, body in (
+                        (1, "Primary Request and Intent", "Fix the export hook properly."),
+                        (3, "Files and Code Sections", "2. Files moved to the new folder"),
+                        (4, "Errors and Fixes", "- Frame count was off by one."),
+                        (8, "Current Work", "Re-running the export tests now."))) + "\n"
+                topic, digest = COMMON.digest_compact_summary(text)
+                self.assertEqual(topic, "Re-running the export tests now.")
+                self.assertIn("Primary request and intent: Fix the export hook properly.", digest)
+                self.assertIn("Frame count was off by one.", digest)
+                self.assertNotIn("Files moved", digest)
+
+    def test_section_header_with_a_note_after_the_name_is_read(self) -> None:
+        topic, digest = COMMON.digest_compact_summary(
+            "Summary:\n1. **Primary Request and Intent** (typed today)\nFix the export hook.\n"
+            "2. **Current Work**\nRe-running the export tests now.\n")
+        self.assertEqual(topic, "Re-running the export tests now.")
+        self.assertIn("Primary request and intent: (typed today) Fix the export hook.", digest)
 
     def test_plain_session_start_saves_nothing(self) -> None:
         doctor = unittest.mock.Mock(returncode=0, stdout="", stderr="")
@@ -338,6 +361,34 @@ class ClaudePrePromptHookTests(unittest.TestCase):
             self.assertLess(context.index("New thing"), context.index("Old thing"))
             self.assertEqual(context.count("New thing"), 1)
             self.assertEqual(context.count("Middle"), 1)
+
+    def test_a_rewritten_compaction_note_counts_from_its_last_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            memory = vault / "Project Memory"
+
+            def note(rel: str, created: str, title: str) -> None:
+                path = memory / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'---\ntitle: "{title}"\ncreated: "{created}"\n---\n# {title}\n', encoding="utf-8")
+
+            note("alpha/Runs/2026-06-03-0900-first.md", "2026-06-03T18:00:00+02:00", "Evening work")
+            note("alpha/Runs/2026-06-03-1200-noon.md", "2026-06-03T12:00:00+02:00", "Noon work")
+            note("beta/Runs/2026-06-03-1500-tea.md", "2026-06-03T15:00:00+02:00", "Tea work")
+            # A date from another day, or none that reads, leaves the file name in charge.
+            note("beta/Runs/2026-06-02-1000-old.md", "2026-06-05T10:00:00+02:00", "Copied note")
+            note("beta/Runs/2026-06-02-0900-odd.md", "soon", "Odd note")
+            (memory / "alpha" / "Current Memory.md").write_text("# Current Memory\n\n- A fact.\n", encoding="utf-8")
+
+            self.assertEqual(HOOK._recent_sessions(vault), [
+                ("2026-06-03 18:00", "alpha", "Evening work"), ("2026-06-03 15:00", "beta", "Tea work"),
+                ("2026-06-03 12:00", "alpha", "Noon work"), ("2026-06-02 10:00", "beta", "Copied note"),
+                ("2026-06-02 09:00", "beta", "Odd note")])
+            self.assertEqual(HOOK._recent_projects(vault), [("2026-06-03", "alpha"), ("2026-06-03", "beta")])
+            with patch.object(HOOK, "_OVERVIEW_RUNS", 1):
+                overview = HOOK._project_overview(vault, "alpha")
+            self.assertIn("Evening work", overview)
+            self.assertNotIn("Noon work", overview)
 
     def test_review_questions_are_recognised(self) -> None:
         for prompt in ("What should I work on next?", "what's left?", "Review this app",
@@ -714,10 +765,19 @@ Progress uses measured counts.
             "This session is being continued from a previous conversation. Export render settings work",
             "[Subagent hand-back] The text below is the final report of a subagent.\n"
             "  Export render settings checked at render.py:1038",
+            '<agent-message from="reviewer">\n[Subagent hand-back] The text below is the final report.\n'
+            "  Export render settings checked at render.py:1038\n</agent-message>",
         ):
             with self.subTest(prompt=prompt[:30]):
                 self.assertEqual(self._searches_for(prompt), [])
         self.assertEqual(len(self._searches_for("Why do the export render settings reset?")), 2)
+
+    def test_a_prompt_starting_with_a_dash_still_searches(self) -> None:
+        searches = self._searches_for("--limit=abc why do the export render settings reset?")
+        self.assertEqual(len(searches), 2)
+        for search in searches:
+            self.assertTrue(any(part.startswith("--intent=--limit=abc") for part in search), search)
+            self.assertFalse(search[search.index("--query") + 1].startswith("-"))
 
     def test_a_dropped_name_is_kept_when_one_topic_word_is_left(self) -> None:
         # The project ("demo") and a listed name are dropped while other words
@@ -1172,6 +1232,113 @@ class StopHookTests(unittest.TestCase):
                        "correct the typo in README", "fine tune the model on X",
                        "no tests run in CI, add them", "all tests failing in CI, please fix"):
             self.assertFalse(COMMON.is_answer_prompt(prompt), prompt)
+
+    def test_long_wrapper_prompts_are_cut(self) -> None:
+        body = "please check the export " * 200
+        start = {"type": "user", "uuid": "u1", "isMeta": True, "origin": {"kind": "peer", "name": "Lead", "body": body},
+                 "message": {"content": "Another Claude session sent a message: " + body}}
+        kwargs = self._titled(start, "The export now keeps every frame.")
+        self.assertTrue(kwargs["prompt"].startswith("Message from Lead: please check"))
+        self.assertLessEqual(len(kwargs["prompt"]), 520)
+
+    def test_a_key_across_the_cut_is_redacted_first(self) -> None:
+        key = "sk-" + "a1B2c3D4" * 5
+        for lead in range(470, 500):
+            with self.subTest(lead=lead):
+                stored = STOP._stored_prompt("x " * (lead // 2) + key, None)
+                self.assertNotIn("sk-a", stored)
+
+    def test_a_key_across_the_reply_cut_is_redacted_first(self) -> None:
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "fix the export"}}
+        for lead in range(1440, 1500, 7):
+            with self.subTest(lead=lead):
+                kwargs = self._titled(start, "word " * (lead // 5) + "0a1b2c3d" * 8)
+                self.assertNotIn("0a1b2c", kwargs["summary"])
+
+    def test_a_key_across_a_section_cut_is_redacted_first(self) -> None:
+        for lead in range(640, 700, 7):
+            with self.subTest(lead=lead):
+                _, digest = COMMON.digest_compact_summary(
+                    "Summary:\n1. Primary Request and Intent:\n" + "word " * (lead // 5) + "0a1b2c3d" * 8
+                    + "\n2. Current Work:\nFixing the export hook.")
+                self.assertNotIn("0a1b2c", digest)
+                self.assertIn("Fixing the export hook.", digest)
+
+    def test_redacting_twice_changes_nothing(self) -> None:
+        once = COMMON.redact_secrets("password: hunter22222 then run tests")
+        self.assertEqual(once, "password: [redacted secret] then run tests")
+        self.assertEqual(COMMON.redact_secrets(once), once)
+        quoted = COMMON.redact_secrets('api_key="sk-ant-' + "a1B2c3D4" * 4 + '" next')
+        self.assertEqual(quoted, 'api_key="[redacted secret]" next')
+
+    def test_json_secrets_are_redacted(self) -> None:
+        for text in ('{"password": "hunter22222"}', "{'db_password':'hunter22222'}",
+                     r'"{\"password\": \"hunter22222\"}"', 'password="hunter22222"'):
+            with self.subTest(text=text):
+                self.assertNotIn("hunter", COMMON.redact_secrets(text))
+        for text in ('"token": 12', '{"title": "password reset page"}', "the token: it expires"):
+            self.assertEqual(COMMON.redact_secrets(text), text)
+
+    def test_text_starting_with_a_dash_is_not_read_as_an_option(self) -> None:
+        with patch.object(COMMON.subprocess, "run") as run:
+            COMMON.record_run("/w", "demo", title="--t", prompt="--force", summary="- s", actions="-a",
+                              tags="x", decisions="--force")
+        cmd = run.call_args.args[0]
+        for part in ("--title=--t", "--prompt=--force", "--summary=- s", "--actions=-a", "--decisions=--force"):
+            self.assertIn(part, cmd)
+
+    def test_typed_prompts_are_not_cut(self) -> None:
+        body = "please check the export " * 60
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": body}}
+        self.assertGreater(len(self._titled(start, "The export now keeps every frame.")["prompt"]), 1200)
+
+    def test_continued_session_note_stores_the_last_request_not_the_summary(self) -> None:
+        entries = [
+            {"type": "user", "uuid": "u0", "origin": {"kind": "human"}, "message": {"content": "fix the export hook"}},
+            {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "yes"}},
+            {"type": "user", "uuid": "p1", "origin": {"kind": "peer", "name": "Lead"}, "message": {"content": "hello there"}},
+            {"type": "user", "uuid": "p2", "message": {"content": "Another Claude session sent a message: status?"}},
+            {"type": "user", "uuid": "i1", "message": {"content": "[Request interrupted by user]"}},
+            {"type": "system", "subtype": "compact_boundary"},
+            {"type": "user", "uuid": "u2", "isCompactSummary": True, "message": {
+                "content": "This session is being continued from a previous conversation that ran out of context. "
+                           + "Long summary. " * 300}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "/b.py"}},
+                {"type": "text", "text": "The export now keeps every frame."}]}},
+        ]
+        with self._state():
+            kwargs = self._run_stop(entries).call_args.kwargs
+        self.assertEqual(kwargs["prompt"], "Continued after a compaction. Last request: fix the export hook")
+        self.assertEqual(kwargs["title"], "The export now keeps every frame.")
+
+    def test_clicked_answer_is_stored_as_a_decision(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "answers.txt"
+        path.write_text('Approval bot: "(?P<answer>.+?)" to "(?P<question>.+?)"\n(unclosed\n.*\n', encoding="utf-8")
+        start = {"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {
+            "content": 'Approval bot: "Keep both" to "Which export format?" (sent from the web page; other options: x)'}}
+        with patch.dict(os.environ, {"OBMEM_ANSWER_PROMPTS_FILE": str(path)}):
+            kwargs = self._titled(start, "The export now writes both formats.")
+            self.assertEqual(kwargs["decisions"], "Which export format? Answer: Keep both")
+            self.assertEqual(kwargs["prompt"], "Which export format? Answer: Keep both")
+            self.assertEqual(kwargs["title"], "The export now writes both formats.")
+            self.assertEqual(COMMON.answered_question("fix the export hook"), "")
+        self.assertEqual(self._titled(start, "The export now writes both formats.")["decisions"], "")
+
+    def test_title_skips_an_opening_status_sentence(self) -> None:
+        for reply in ("The full test suite is running. The export now keeps every frame.",
+                      "Waiting on CI. The export now keeps every frame.",
+                      "Both reviews are still running. I'll report when they finish. The export now keeps every frame.",
+                      "The build is running:\n\n- The export now keeps every frame."):
+            with self.subTest(reply=reply[:30]):
+                self.assertEqual(COMMON.reply_title(reply), "The export now keeps every frame.")
+        for reply in ("The old hook is still running twice per turn. Fix is in.",
+                      "The tests are running faster now that the cache is shared.",
+                      "The fix is in and the full test suite is running. Nothing else changed today.",
+                      "The full suite is running. Once it's green I'll commit and push."):
+            with self.subTest(reply=reply[:30]):
+                self.assertEqual(COMMON.reply_title(reply).split(".")[0], reply.split(".")[0])
+        self.assertEqual(COMMON.reply_title("The full test suite is running."), "The full test suite is running.")
 
     def test_too_short_reply_keeps_the_wrapper_title(self) -> None:
         start = {"type": "user", "uuid": "u1", "isMeta": True, "origin": {"kind": "peer", "name": "Reviewer", "body": "status?"},

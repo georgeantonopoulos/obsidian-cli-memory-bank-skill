@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import math
@@ -252,20 +253,48 @@ class ConfigStore:
             self._write_state(data)
 
     def _write_state(self, data: Dict[str, object]) -> None:
-        with self.state_file.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        # Replaced whole: a save running at the same moment must never read it half written.
+        target = self.state_file.resolve()
+        temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
+                out.write(text)
+            os.replace(temp, target)
+        except PermissionError:
+            # The folder is read-only, or (Windows) another process has the file
+            # open and it cannot be replaced: write in place.
+            target.write_text(text, encoding="utf-8")
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
         self._harden_permissions()
 
+    @contextlib.contextmanager
+    def _updating(self) -> Iterator[Dict[str, object]]:
+        """The state to change, saved at the end of the block. Locked, so
+        simultaneous updates do not drop each other's change."""
+        try:
+            handle = open(self.state_file.with_name(self.state_file.name + ".lock"), "a")
+        except OSError:  # a folder we cannot write to: update without the lock
+            handle = None
+        try:
+            with _note_lock(handle) if handle else contextlib.nullcontext():
+                data = self.load()
+                yield data
+                self.save(data)
+        finally:
+            if handle:
+                handle.close()
+
     def set_vault(self, vault_path: Path, workspace: Optional[Path]) -> Dict[str, object]:
-        data = self.load()
         normalized_vault = str(vault_path.resolve())
-        if workspace is not None:
-            key = normalize_workspace(workspace)
-            data["workspace_vaults"][key] = normalized_vault  # type: ignore[index]
-        if not data.get("default_vault_path"):
-            data["default_vault_path"] = normalized_vault
-        self.save(data)
+        with self._updating() as data:
+            if workspace is not None:
+                key = normalize_workspace(workspace)
+                data["workspace_vaults"][key] = normalized_vault  # type: ignore[index]
+            if not data.get("default_vault_path"):
+                data["default_vault_path"] = normalized_vault
         return data
 
     def resolve_vault(self, workspace: Optional[Path]) -> str:
@@ -294,33 +323,23 @@ class ConfigStore:
     def set_search_ranker(self, ranker: str) -> None:
         if ranker not in ("local", "auto", "jev"):
             raise ValueError(f"Invalid search ranker: {ranker}")
-        data = self.load()
-        data["search_ranker"] = ranker
-        self.save(data)
+        with self._updating() as data:
+            data["search_ranker"] = ranker
 
     def set_audit_every_runs(self, runs: int) -> None:
-        data = self.load()
-        data["audit_every_runs"] = max(0, runs)
-        self.save(data)
+        with self._updating() as data:
+            data["audit_every_runs"] = max(0, runs)
 
     def bump_run_counter(self, workspace: Path, project_slug: str) -> int:
-        data = self.load()
-        counters: Dict[str, int] = data.get("run_counters", {})  # type: ignore[assignment]
         key = self._counter_key(workspace, project_slug)
-        next_value = int(counters.get(key, 0)) + 1
-        counters[key] = next_value
-        data["run_counters"] = counters
-        self.save(data)
-        return next_value
+        with self._updating() as data:
+            counters: Dict[str, int] = data["run_counters"]  # type: ignore[assignment]
+            counters[key] = int(counters.get(key, 0)) + 1
+        return counters[key]
 
     def reset_run_counter(self, workspace: Path, project_slug: str) -> None:
-        data = self.load()
-        counters: Dict[str, int] = data.get("run_counters", {})  # type: ignore[assignment]
-        key = self._counter_key(workspace, project_slug)
-        if key in counters:
-            del counters[key]
-            data["run_counters"] = counters
-            self.save(data)
+        with self._updating() as data:
+            data["run_counters"].pop(self._counter_key(workspace, project_slug), None)  # type: ignore[attr-defined]
 
     @staticmethod
     def _counter_key(workspace: Path, project_slug: str) -> str:
@@ -662,6 +681,20 @@ class ObsidianCLI:
         lines = [f"{len(backlinks)} backlink(s) to [[{target}]]."]
         lines.extend(f"- {path}" for path in backlinks)
         return "\n".join(lines)
+
+    def create_new(self, relative_path: Path, content: str) -> bool:
+        """Write a note only if the name is free; False if another writer has it."""
+        if self.dry_run:
+            print(self.write_file(relative_path, content, overwrite=False))
+            return True
+        absolute = self.vault_path / relative_path
+        absolute.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(absolute, "x", encoding="utf-8") as handle:
+                handle.write(content)
+        except FileExistsError:
+            return False
+        return True
 
     def ensure_note(self, relative_path: Path, content: str) -> str:
         absolute = self.vault_path / relative_path
@@ -2643,7 +2676,8 @@ def _link_key(target: str) -> str:
 
 
 class _note_lock:
-    """Exclusive advisory lock on an open note (no-op where fcntl is missing).
+    """Exclusive advisory lock on an open note (no-op where fcntl is missing or
+    the file system has no locks, as on some network drives).
 
     Taken by ``append_file`` and by link rewrites during compaction. Other
     obmem writers (Related-link weaving, index line edits) and other programs
@@ -2652,14 +2686,20 @@ class _note_lock:
 
     def __init__(self, handle) -> None:
         self.handle = handle
+        self.locked = False
 
     def __enter__(self) -> "_note_lock":
         if fcntl is not None:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+                self.locked = True
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS):
+                    raise
         return self
 
     def __exit__(self, *exc) -> None:
-        if fcntl is not None:
+        if self.locked:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
 
 
@@ -3247,6 +3287,8 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
         except (OSError, UnicodeDecodeError):
             continue
         front = text.split("\n---", 1)[0] if text.startswith("---") else ""
+        if _is_compaction_note(front):  # rewritten by the session's next compaction
+            continue
         found = _FRONT_SESSION_RE.search(front)
         note_session = found.group(1).strip() if found else ""
         # A note already merged into: its newest update says whether the work is still open.
@@ -3257,6 +3299,109 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
                 None, new_summary.lower(), old_summary.lower()).ratio() >= _MERGE_SIMILARITY:
             return note, "nearly the same as a recent save"
     return None
+
+
+# Both tags: a note someone records *about* compaction carries only the second.
+_COMPACTION_TAGS = {"auto-log", "compaction"}
+
+
+def _is_compaction_note(front: str) -> bool:
+    return _COMPACTION_TAGS <= set(re.findall(r'^\s*- "?([\w-]+)"?\s*$', front, re.MULTILINE))
+
+
+# How the SessionStart hook opens the list it saves when it finds no summary.
+_FALLBACK_SUMMARY = "Recent requests before compaction:"
+
+
+def _would_lose_summary(summary: str, note_text: str) -> bool:
+    """True if ``summary`` is only a fallback list and the note holds a real summary."""
+    return (summary.strip().startswith(_FALLBACK_SUMMARY)
+            and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in note_text)
+
+
+def _compaction_target(runs_dir: Path, session: str, summary: str = "",
+                       now: Optional[datetime] = None) -> Optional[Path]:
+    """Today's compaction note of this session that ``summary`` may replace, or None.
+
+    A fallback list of requests never replaces a real summary.
+
+    Each compaction summary restates the session so far, so a long session
+    otherwise leaves dozens of near-copies a day that crowd out other notes."""
+    if not session:
+        return None
+    day = (now or datetime.now()).strftime("%Y-%m-%d")
+    for note in sorted(runs_dir.glob(f"{day}-*.md"), reverse=True):
+        try:
+            text = note.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        front = text.split("\n---", 1)[0] if text.startswith("---") else ""
+        found = _FRONT_SESSION_RE.search(front)
+        if not found or found.group(1).strip() != session or not _is_compaction_note(front):
+            continue
+        if _would_lose_summary(summary, text):
+            continue
+        return note
+    return None
+
+
+_EARLIER_HEADING = "## Earlier Compactions"
+
+
+def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
+    """Put the newest summary in ``note``; the one it replaces leaves its title."""
+    title = args.title.strip()
+
+    def transform(body: str) -> Tuple[str, int]:
+        # Again, now under the lock: a real summary may have landed since the note was picked.
+        if _would_lose_summary(args.summary, body):
+            return body, 0
+        old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
+        summary = re.search(r"^## Summary\n.*(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
+        if not old_title or not summary:
+            return body, 0
+        body = body[:summary.start()] + f"## Summary\n{args.summary.strip()}\n\n" + body[summary.end():]
+        body = body[:old_title.start()] + f"# {title}" + body[old_title.end():]
+        stamp = escape_yaml(now_iso())
+        # `created` too: prompt search uses it to tell whether the session
+        # still holds this text in its context.
+        for field, value in (("title", escape_yaml(title)), ("created", stamp), ("updated", stamp)):
+            body = re.sub(rf"^{field}:.*$", lambda _m: f"{field}: {value}", body, count=1, flags=re.MULTILINE)
+        earlier = f"- Until {datetime.now().strftime('%H:%M')}: {old_title.group(1).strip()}"
+        body = body.rstrip("\n")
+        # The last one, below the actions: a summary can quote the heading.
+        heading = body.rfind(f"\n{_EARLIER_HEADING}\n")
+        if heading > body.rfind("\n## Actions Taken\n"):
+            at = heading + len(_EARLIER_HEADING) + 2
+            body = f"{body[:at]}{earlier}\n{body[at:]}"
+        else:
+            body += f"\n\n{_EARLIER_HEADING}\n{earlier}"
+        return body + "\n", 1
+
+    return bool(_rewrite_note(note, transform))
+
+
+def _refresh_descriptions(vault_path: Path, paths: NotePaths, note: Path) -> None:
+    """Make the lines that describe ``note`` elsewhere match its new summary:
+    Run Log, MOC, and the Related entry in each note it links to."""
+    link = _wikilink(note)
+
+    def refresh(target: Path, lead: str, limit: int) -> None:
+        def transform(body: str) -> Tuple[str, int]:
+            # Read under the lock, so the newest of two simultaneous saves wins.
+            brief = _brief(_section((vault_path / note).read_text(encoding="utf-8"), "Summary"), limit)
+            return re.subn(rf"^{re.escape(lead)}.*$", lambda _m: lead + brief, body, flags=re.MULTILINE)
+
+        _rewrite_note(vault_path / target, transform)
+
+    for index in (paths.run_log, paths.moc):
+        refresh(index, f"- {link}: ", _INDEX_BRIEF_CHARS)
+    try:
+        related = _section((vault_path / note).read_text(encoding="utf-8"), "Related")
+    except (OSError, UnicodeDecodeError):
+        return
+    for target in re.findall(r"^- \[\[([^\]|#]+)", related, re.MULTILINE):
+        refresh(Path(f"{target}.md"), f"- {link} — ", _RELATED_BRIEF_CHARS)
 
 
 def _merge_into_run(note: Path, args: argparse.Namespace) -> bool:
@@ -3294,7 +3439,21 @@ def cmd_record_run(args: argparse.Namespace) -> None:
         if isinstance(value, str):
             setattr(args, field, _without_dead_links(value, notes))
 
-    if not getattr(args, "no_merge", False):
+    compaction = _COMPACTION_TAGS <= set(parse_tags(args.tags))
+    if compaction and not getattr(args, "no_merge", False) and not (
+            _has_content(args.decisions) or _has_content(args.questions)):
+        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""), args.summary)
+        if earlier is not None:
+            note = earlier.relative_to(vault_path)
+            if cli.dry_run:
+                print(f"[dry-run] would replace the summary in {note.as_posix()}")
+                return
+            if _replace_compaction(earlier, args):
+                _refresh_descriptions(vault_path, paths, note)
+                print(f"Recorded run note: {note.as_posix()}")
+                print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
+                return
+    elif not compaction and not getattr(args, "no_merge", False):
         target = _merge_target(vault_path / paths.runs_dir,
                                _run_extra(args).get("session", ""), args.summary)
         if target is not None:
@@ -3348,7 +3507,12 @@ def cmd_record_run(args: argparse.Namespace) -> None:
         + (["", "## Decisions", args.decisions.strip()] if _has_content(args.decisions) else [])
         + (["", "## Open Questions", args.questions.strip()] if _has_content(args.questions) else [])
     )
-    cli.ensure_note(run_note_path, run_note)
+    # Another save with this title in the same minute, maybe from a session
+    # saving right now, has the name: take the next one instead of losing a note.
+    copy = 2
+    while not cli.create_new(run_note_path, run_note):
+        run_note_path = paths.runs_dir / f"{timestamp}-{run_slug}-{copy}.md"
+        copy += 1
     index_line = f"- {_wikilink(run_note_path)}: {_brief(args.summary, _INDEX_BRIEF_CHARS)}"
     cli.append(paths.run_log, index_line)
     cli.append(paths.moc, index_line)

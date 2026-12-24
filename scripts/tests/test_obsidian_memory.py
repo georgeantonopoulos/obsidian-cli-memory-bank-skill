@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -59,7 +61,8 @@ def setUpModule() -> None:
     # Keep the user's own ~/.config/obmem/wrapper-prompts.txt out of the tests.
     global _WRAPPER_ENV
     tmp = tempfile.mkdtemp()
-    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
+    _WRAPPER_ENV = unittest.mock.patch.dict(os.environ, {"OBMEM_WRAPPER_PROMPTS_FILE": os.path.join(tmp, "none.txt"),
+                                                      "OBMEM_ANSWER_PROMPTS_FILE": os.path.join(tmp, "none.txt")})
     _WRAPPER_ENV.start()
 
 
@@ -203,6 +206,182 @@ class ObsidianMemoryTests(unittest.TestCase):
                          "--actions", "x", session="s9")
             runs = list((vault / "Project Memory/demo/Runs").glob("*.md"))
             self.assertEqual(len(runs), 1)
+
+    def test_same_title_in_the_same_minute_keeps_both_saves(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            for summary in ("Export keeps every frame.", "Login page redirects correctly."):
+                self._record(vault, "--title", "Fix", "--prompt", "p", "--summary", summary, "--actions", "a")
+            text = "".join(p.read_text() for p in (vault / "Project Memory/demo/Runs").glob("*.md"))
+            self.assertIn("Export keeps every frame.", text)
+            self.assertIn("Login page redirects correctly.", text)
+
+    def _compaction(self, vault: Path, title: str, summary: str, *extra: str, session: str = "s1") -> str:
+        return self._record(vault, "--title", title, "--prompt", "p", "--summary", summary, "--actions", "a",
+                            "--tags", "claude,auto-log,compaction", *extra, session=session)
+
+    def test_a_sessions_compactions_share_one_note_a_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._compaction(vault, "Compaction: first topic", "Old state.")
+            self._compaction(vault, 'Compaction: "second" topic', r"Newer state \1.")
+            output = self._compaction(vault, "Compaction: third topic", "Newest state.")
+            runs = list((vault / "Project Memory/demo/Runs").glob("*.md"))
+            self.assertEqual(len(runs), 1)
+            self.assertIn("Recorded run note: Project Memory/demo/Runs/", output)
+            text = runs[0].read_text()
+            self.assertIn('title: "Compaction: third topic"', text)
+            self.assertIn("# Compaction: third topic\n", text)
+            self.assertIn("## Summary\nNewest state.\n\n## Actions Taken\na\n", text)
+            self.assertNotIn("Old state", text)
+            self.assertNotIn("Newer state", text)
+            self.assertEqual(text.count("## Earlier Compactions"), 1)
+            earlier = text.split("## Earlier Compactions")[1]
+            self.assertLess(earlier.index('"second" topic'), earlier.index("first topic"))
+            for index in ("Run Log.md", "MOC.md"):
+                self.assertEqual((vault / "Project Memory/demo" / index).read_text().count(f"{runs[0].stem}|"), 1)
+
+    def test_replacing_a_compaction_updates_every_line_that_describes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._record(vault, "--title", "Export fix", "--prompt", "p", "--summary", "Frames are counted.",
+                         "--actions", "a", session="s2")
+            other = next((vault / "Project Memory/demo/Runs").glob("*.md"))
+            self._compaction(vault, "Compaction: export", "Export is broken and needs repair.",
+                             "--related", other.stem)
+            places = [other, *(vault / "Project Memory/demo" / name for name in ("Run Log.md", "MOC.md"))]
+            for place in places:
+                self.assertIn("Export is broken", place.read_text(), place.name)
+            self._compaction(vault, "Compaction: export", r"Export is repaired \1 and verified.")
+            for place in places:
+                text = place.read_text()
+                self.assertNotIn("Export is broken", text, place.name)
+                self.assertEqual(text.count(r"Export is repaired \1 and verified."), 1, place.name)
+                self.assertIn("Frames are counted.", text, place.name)
+
+    def test_fallback_list_never_replaces_a_compaction_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            fallback = "Recent requests before compaction:\n- "
+            self._compaction(vault, "Compaction: export", "The full state of the work.")
+            self._compaction(vault, "Compaction summary: demo", fallback + "fix one")
+            self._compaction(vault, "Compaction summary: demo", fallback + "fix two")
+            texts = sorted(p.read_text() for p in runs.glob("*.md"))
+            self.assertEqual(len(texts), 2)
+            self.assertIn("The full state of the work.", "".join(texts))
+            self.assertIn("- fix two", "".join(texts))
+            self.assertNotIn("- fix one", "".join(texts))
+
+    def test_summary_quoting_the_note_headings_is_replaced_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            quoting = "Added a list.\n## Earlier Compactions\n- quoted\n## Actions Taken\nquoted too"
+            self._compaction(vault, "Compaction: one", quoting)
+            self._compaction(vault, "Compaction: two", quoting)
+            self._compaction(vault, "Compaction: three", "Plain.")
+            text = next((vault / "Project Memory/demo/Runs").glob("*.md")).read_text()
+            self.assertNotIn("quoted", text)
+            earlier = text.split("## Actions Taken\na\n")[1]
+            self.assertEqual(earlier.count("## Earlier Compactions"), 1)
+            self.assertLess(earlier.index("Compaction: two"), earlier.index("Compaction: one"))
+
+    def test_compaction_save_with_a_decision_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._compaction(vault, "Compaction: one", "State one.")
+            self._compaction(vault, "Compaction: two", "State two.", "--decisions", "Keep both formats.")
+            self.assertIn("Keep both formats.", (vault / "Project Memory/demo/Decisions.md").read_text())
+
+    def test_simultaneous_saves_with_one_title_are_all_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = obsidian_memory.ObsidianCLI(vault_path=Path(tmp), dry_run=False)
+            note = Path("Runs/same.md")
+            with ThreadPoolExecutor(8) as pool:
+                won = list(pool.map(lambda i: cli.create_new(note, f"save {i}"), range(40)))
+            self.assertEqual(won.count(True), 1)
+            self.assertEqual((Path(tmp) / note).read_text(), f"save {won.index(True)}")
+
+    def test_summary_that_lands_after_the_note_was_picked_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            fallback = "Recent requests before compaction:\n- fix one"
+            self._compaction(vault, "Compaction summary: demo", fallback)
+            note = next((vault / "Project Memory/demo/Runs").glob("*.md"))
+            self._compaction(vault, "Compaction: export", "The full state of the work.")
+            late = argparse.Namespace(title="Compaction summary: demo", summary=fallback)
+            self.assertFalse(obsidian_memory._replace_compaction(note, late))
+            self.assertIn("The full state of the work.", note.read_text())
+
+    def test_simultaneous_state_updates_are_all_counted_and_never_read_half_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            obsidian_memory.ConfigStore(state).set_vault(Path(tmp), None)
+
+            def bump(_: int) -> str:
+                store = obsidian_memory.ConfigStore(state)
+                store.bump_run_counter(Path(tmp), "demo")
+                return store.resolve_vault(None)
+
+            with ThreadPoolExecutor(8) as pool:
+                vaults = list(pool.map(bump, range(80)))
+            self.assertEqual(set(vaults), {str(Path(tmp).resolve())})
+            self.assertEqual(obsidian_memory.ConfigStore(state).bump_run_counter(Path(tmp), "demo"), 81)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+    def test_state_is_saved_where_replacing_or_locking_is_refused(self) -> None:
+        for module, name, error in ((os, "replace", PermissionError(13, "in use")),
+                                    (obsidian_memory.fcntl, "flock", OSError(errno.ENOTSUP, "no locks"))):
+            with self.subTest(refused=name), tempfile.TemporaryDirectory() as tmp:
+                store = obsidian_memory.ConfigStore(Path(tmp) / "state.json")
+                with patch.object(module, name, side_effect=error):
+                    store.set_audit_every_runs(9)
+                self.assertEqual(store.get_audit_every_runs(), 9)
+                self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+    def test_state_file_behind_a_link_stays_a_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real, link = Path(tmp) / "real.json", Path(tmp) / "state.json"
+            obsidian_memory.ConfigStore(real).set_vault(Path(tmp), None)
+            link.symlink_to(real)
+            obsidian_memory.ConfigStore(link).set_audit_every_runs(9)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(obsidian_memory.ConfigStore(real).get_audit_every_runs(), 9)
+
+    def test_compactions_of_other_sessions_and_days_keep_their_own_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            self._compaction(vault, "Compaction: one", "State one.")
+            self._compaction(vault, "Compaction: two", "State two.", session="s2")
+            self._compaction(vault, "Compaction: three", "State three.", "--no-merge")
+            runs = vault / "Project Memory/demo/Runs"
+            self.assertEqual(len(list(runs.glob("*.md"))), 3)
+            for note in runs.glob("*.md"):
+                note.rename(note.with_name("2020-01-01" + note.name[10:]))
+            self._compaction(vault, "Compaction: four", "State four.")
+            self.assertEqual(len(list(runs.glob("*.md"))), 4)
+
+    def test_compactions_and_other_saves_do_not_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            pending = "Export fix is in but not committed yet; the suite is running."
+            self._record(vault, "--title", "Fix export", "--prompt", "p", "--summary", pending, "--actions", "a")
+            self._compaction(vault, "Compaction: export", pending)
+            self.assertEqual(len(list(runs.glob("*.md"))), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            self._compaction(vault, "Compaction: export", pending)
+            self._record(vault, "--title", "Fix export", "--prompt", "p", "--summary", pending, "--actions", "a")
+            self.assertEqual(len(list(runs.glob("*.md"))), 2)
+            # A note someone records about compaction is an ordinary note.
+            self._record(vault, "--title", "Compaction bug", "--prompt", "p", "--summary", "Compaction hook fixed.",
+                         "--actions", "a", "--tags", "compaction,hooks", session="s2")
+            self._record(vault, "--title", "Compaction bug", "--prompt", "p", "--summary", "Another cause found.",
+                         "--actions", "a", "--tags", "compaction,hooks", session="s2")
+            self.assertEqual(len(list(runs.glob("*.md"))), 4)
 
     def test_record_run_ignores_saves_older_than_the_merge_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

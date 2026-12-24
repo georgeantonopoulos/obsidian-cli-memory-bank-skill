@@ -16,7 +16,7 @@ import time
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 ANTIGRAVITY_EDIT_TOOLS = frozenset({
@@ -106,10 +106,10 @@ _SECRET_PATTERNS = (
     ),
     # Authorization headers
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{16,}=*"),
-    # key=value / key: value where the key names a secret
+    # key=value / key: value / "key": "value" (JSON, also escaped) where the key names a secret
     re.compile(
         r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|token|secret|passw(?:or)?d|credential)[A-Za-z0-9_]*)"
-        r"(\s*[=:]\s*)[\"']?[^\s\"']{8,}[\"']?"
+        r"(\\?[\"']?\s*[=:]\s*)(?!\\?[\"']?\[redacted)\\?[\"']?[^\s\"']{8,}[\"']?"
     ),
     # Long opaque tokens: 32+ chars mixing letters and digits (hex digests, JWT parts,
     # keys). Hyphens are excluded so dated note slugs and UUIDs survive.
@@ -161,43 +161,73 @@ def _wrapper_prompts_file() -> Path:
     return Path(override).expanduser() if override else Path.home() / ".config" / "obmem" / "wrapper-prompts.txt"
 
 
-_user_wrapper_cache: Dict[Tuple[str, float], Tuple[re.Pattern, ...]] = {}
+_user_pattern_cache: Dict[str, Tuple[float, Tuple[re.Pattern, ...]]] = {}
+
+
+def _user_patterns(path: Path) -> Tuple[re.Pattern, ...]:
+    """The regular expressions in a per-user file: one per line, ``#`` for
+    comments. A line that is not a valid expression, or that matches an empty
+    prompt (and so every prompt), is skipped."""
+    try:
+        modified = path.stat().st_mtime
+    except (OSError, ValueError):
+        return ()
+    cached = _user_pattern_cache.get(str(path))
+    if cached and cached[0] == modified:
+        return cached[1]
+    patterns = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            pattern = re.compile(line)
+        except re.error:
+            continue
+        if pattern.match(""):  # would match every prompt
+            continue
+        patterns.append(pattern)
+    _user_pattern_cache[str(path)] = (modified, tuple(patterns))
+    return tuple(patterns)
 
 
 def user_wrapper_patterns() -> Tuple[re.Pattern, ...]:
-    """Optional per-user regular expressions for prompts that are wrappers.
+    """Optional per-user expressions for prompts that are wrappers.
 
     For tools that start turns with a fixed label (a scheduler, a dispatcher)
-    whose opening words would otherwise become every note's title. One Python
-    regular expression per line, matched at the start of the prompt; ``#`` for
-    comments. A line that is not a valid expression, or that matches an empty
-    prompt (and so every prompt), is skipped.
+    whose opening words would otherwise become every note's title. Matched at
+    the start of the prompt.
     """
-    path = _wrapper_prompts_file()
-    try:
-        key = (str(path), path.stat().st_mtime)
-    except (OSError, ValueError):
-        return ()
-    if key not in _user_wrapper_cache:
-        patterns = []
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
-            lines = []
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            try:
-                pattern = re.compile(line)
-            except re.error:
-                continue
-            if pattern.match(""):  # would match every prompt
-                continue
-            patterns.append(pattern)
-        _user_wrapper_cache.clear()
-        _user_wrapper_cache[key] = tuple(patterns)
-    return _user_wrapper_cache[key]
+    return _user_patterns(_wrapper_prompts_file())
+
+
+def _answer_prompts_file() -> Path:
+    override = os.environ.get("OBMEM_ANSWER_PROMPTS_FILE", "").strip()
+    return Path(override).expanduser() if override else Path.home() / ".config" / "obmem" / "answer-prompts.txt"
+
+
+def answered_question(prompt: str) -> str:
+    """The decision in a prompt that a tool sent for a clicked answer, else ''.
+
+    Tools with approval buttons wrap the choice in fixed wording. Each line of
+    the user's answer-prompts file is an expression with a named group
+    ``answer`` and optionally ``question``, matched at the start of the prompt.
+    """
+    text = " ".join(prompt.split())
+    for pattern in _user_patterns(_answer_prompts_file()):
+        match = pattern.match(text)
+        if not match:
+            continue
+        groups = match.groupdict()
+        answer = (groups.get("answer") or "").strip()
+        question = (groups.get("question") or "").strip()
+        if answer:
+            return f"{question} Answer: {answer}" if question else answer
+    return ""
 
 
 def is_wrapper_prompt(prompt: str) -> bool:
@@ -248,7 +278,7 @@ _WORK_WORD = (r"(?:the|a|an|my|its|their|both|all|this|that|and|or|of|to|before|
               r"full|whole|unit|app|test|tests|focused|headless|remaining|last|final|"
               r"independent|live|two|three|other|first|second|"
               r"run|runs|suite|build|builds|CI|review|reviews|reviewer|reviewers|"
-              r"check|checks|fact-check|job|jobs|agent|agents|agent's|investigators?|"
+              r"check|checks|fact-check|lint|job|jobs|agent|agents|agent's|investigators?|"
               r"survey|ranking|builders?|validator|Codex|CodeRabbit|PR|"
               r"report|reports|reporting|back|merging|starting|finish|click|"
               r"rewrite|status|page|deploy|answer|[#]?\d+)")
@@ -260,7 +290,7 @@ _WAITING_SENTENCE_RE = re.compile(
     rf"(?:(?:I['’]m|I am|now|still) )?(?:still )?waiting (?:on|for){_OBJECT}"
     r"|(?:the |both |my )?(?:(?:full|whole|unit|app|test|focused|headless|remaining|last|independent) ){0,3}"
     r"(?:tests?|suite|(?:test )?run|build|CI|reviews?|reviewer|checks?|jobs?|agents?)"
-    r"(?:'s| is| are)? still (?:running|building|going)"
+    r"(?:(?:'s| is| are)? still (?:running|building|going)|(?: is| are) (?:now )?running(?: now| again)?)"
     rf"|(?:once|when) {_SUBJECT} {_DONE_VERB}"
     rf"|I['’]ll (?:wait|pick (?:this |it )?up|{_NEXT_STEP}(?: (?:and )?{_NEXT_STEP})?(?:{_OBJECT})?)"
     rf"(?: (?:once|when) {_SUBJECT} {_DONE_VERB})?"
@@ -288,12 +318,42 @@ def is_progress_reply(reply: str) -> bool:
         _WAITING_SENTENCE_RE.fullmatch(clause.rstrip(".;,:!")) for clause in clauses)
 
 
-def reply_title(reply: str) -> str:
-    """The reply's opening sentence, as a note title ('' if there is none).
+# "The full suite is running." opens many replies that go on to say what
+# changed. It is out of date within minutes, so a later sentence titles the
+# note. The whole sentence must be status: "The fix is in and the suite is
+# running" names the work, so it stays.
+_STATUS_SENTENCE_RE = re.compile(
+    r"(?:(?:(?:I['’]m|I am|now|still) )*waiting (?:on|for)\b[^,;:]{0,80}"
+    r"|(?:the|both|my|all)\b(?:(?! (?:is|are|and)\b)[^.;:,]){0,60}?\b(?:tests?|suite|builds?|CI|reviews?|reviewers?|"
+    r"checks?|runs?|lint|proofs?|renders?|download|jobs?|agents?)\b(?:(?! (?:is|are)\b)[^.;:,]){0,30}?"
+    r" (?:is|are) (?:still |now |both |all )*(?:running|building|going)"
+    r"(?: (?:now|again|in the background|on [\w-]+(?: [\w-]+){0,2}))*)[.:]?",
+    re.IGNORECASE)
+# What happens next is no title either; if nothing else follows, the opening stays.
+_PLAN_SENTENCE_RE = re.compile(
+    r"(?:once|when|after that|next|then|I['’]ll|I will|each one|nothing (?:needs|is needed))\b", re.IGNORECASE)
 
-    Replies lead with the outcome, so their first sentence names what the turn
-    did. A very short opener ("Done.") takes the next sentence along.
+
+def reply_title(reply: str) -> str:
+    """The sentence that names what the reply did, as a note title ('' if none).
+
+    Replies lead with the outcome, so that is the opening sentence, unless it
+    only says that work is still running and a later one says more.
     """
+    titles = _title_sentences(reply)
+    first = next(titles, "")
+    if not _STATUS_SENTENCE_RE.fullmatch(first):
+        return first
+    for title in titles:
+        if not any(r.fullmatch(title) for r in (_STATUS_SENTENCE_RE, _WAITING_SENTENCE_RE)) \
+                and not _PLAN_SENTENCE_RE.match(title):
+            return title
+    return first
+
+
+def _title_sentences(reply: str) -> Iterator[str]:
+    """The reply's sentences that are long enough to be a title. A very short
+    one ("Done.") takes the next sentence of its line along."""
     in_code = False
     for line in strip_reminders(reply).splitlines():
         bare = line.strip()
@@ -304,17 +364,15 @@ def reply_title(reply: str) -> str:
             continue
         # A leading "-" would read as an option to record-run's --title and lose the note.
         text = " ".join(_MARKDOWN_RE.sub("", line).split()).rstrip(":").lstrip("-").strip()
-        if not text:
-            continue
         sentences = _SENTENCE_END_RE.split(text)
-        title = sentences[0]
-        if len(title) < 20 and len(sentences) > 1:
-            title = f"{title} {sentences[1]}"
-        # A heading or "(quiet)" says nothing: try the next line, else the
-        # caller keeps its own title.
-        if len(title) >= _MIN_REPLY_TITLE:
-            return title
-    return ""
+        while sentences:
+            title = sentences.pop(0)
+            if len(title) < 20 and sentences and not _STATUS_SENTENCE_RE.fullmatch(title):
+                title = f"{title} {sentences.pop(0)}"
+            # A heading or "(quiet)" says nothing: try the next one, else the
+            # caller keeps its own title.
+            if len(title) >= _MIN_REPLY_TITLE:
+                yield title
 
 
 # ---------------------------------------------------------------------------
@@ -474,9 +532,11 @@ def _user_prompt_text(entry: Dict[str, Any]) -> str:
 
 
 def recent_prompts(transcript_path: str, limit: int = 5) -> List[str]:
-    # A compaction summary is stored as a user entry but is not a request.
-    entries = [e for e in _load_transcript(transcript_path) if not e.get("isCompactSummary")]
-    prompts = [p for p in map(_user_prompt_text, entries) if p]
+    # A compaction summary, an interrupt marker and another session's message are
+    # stored as user entries but are not requests.
+    entries = [e for e in _load_transcript(transcript_path) if not e.get("isCompactSummary") and _is_typed(e)]
+    prompts = [p for p in map(_user_prompt_text, entries)
+               if p and not p.startswith("[Request interrupted") and not _PEER_WRAPPER_RE.match(p)]
     return prompts[-limit:]
 
 
@@ -485,13 +545,20 @@ def recent_prompts(transcript_path: str, limit: int = 5) -> List[str]:
 # The summary Claude Code writes when it compacts a session
 # ---------------------------------------------------------------------------
 
-# "1. Primary Request and Intent:" / "1. **Primary Request and Intent:**" / "4. Errors and fixes: none".
+# "1. Primary Request and Intent:" / "1. **Primary Request and Intent:**" / "4. Errors and fixes: none",
+# and without a colon: "1. **Primary Request and Intent**" / "## 3. Files and Code (repo root /x)".
 # Only the section names Claude Code writes, at the start of the line: numbered
-# items inside a section ("   1. Fix the bug:") are not headers.
+# items inside a section ("   1. Fix the bug:") are not headers. Without the
+# colon the whole name must match, so an item "2. Files moved" is not one either.
 _SECTION_NAMES = (r"Primary Request|Key Technical|Files|Errors|Problem Solving|All user messages|"
                   r"Pending Tasks?|Current Work|Optional Next Step")
+_SECTION_FULL_NAMES = (r"Primary Request and Intent|Key Technical Concepts|Files and Code(?: Sections)?|"
+                       r"Errors and Fixes|Problem Solving|All User Messages|Pending Tasks?|Current Work|"
+                       r"Optional Next Steps?")
 _SECTION_RE = re.compile(
-    rf"^ ?\d+\.[ \t]*\**[ \t]*((?:{_SECTION_NAMES})[^:*\n]{{0,60}}?)[ \t]*\**[ \t]*:[ \t]*\**[ \t]*(.*)$",
+    rf"^ ?(?:#{{1,4}}[ \t]+)?\**\d+\.[ \t]*\**[ \t]*(?:"
+    rf"(?P<name>(?:{_SECTION_NAMES})[^:*\n]{{0,60}}?)[ \t]*\**[ \t]*:[ \t]*\**[ \t]*(?P<rest>.*)"
+    rf"|(?P<bare>{_SECTION_FULL_NAMES})[ \t]*\**[ \t]*(?P<note>\(.*)?)$",
     re.MULTILINE | re.IGNORECASE)
 _COMPACT_LEAD_RE = re.compile(r"^.*?(?:Summary:|summary below covers[^\n]*\n)", re.DOTALL)
 _COMPACT_TAIL_RE = re.compile(
@@ -536,14 +603,19 @@ def digest_compact_summary(text: str) -> Tuple[str, str]:
     sections: Dict[str, str] = {}
     for i, head in enumerate(heads):
         end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-        sections[head.group(1).strip().lower()] = (head.group(2) + "\n" + text[head.end():end]).strip()
+        rest = head.group("rest") or head.group("note") or ""
+        if rest.count("**") % 2:  # the heading's own closing bold mark
+            rest = rest.replace("**", "", 1)
+        name = (head.group("name") or head.group("bare")).strip().lower()
+        # Before any cut below: half a key no longer looks like one.
+        sections[name] = redact_secrets((rest + "\n" + text[head.end():end]).strip())
     parts = []
     for key, budget in _SUMMARY_KEEP:
         name = next((n for n in sections if n.startswith(key)), None)
         if name and sections[name]:
             parts.append(f"{name.capitalize()}: {truncate(sections[name], budget)}")
     if not parts:
-        return "", truncate(text, 3000)
+        return "", truncate(redact_secrets(text), 3000)
     # What the session was doing when it compacted names the note best; the
     # request is the fallback. Label lines ("Earlier this session:") are skipped.
     topic = ""
@@ -993,20 +1065,23 @@ def mark_prompt_searched(session_id: str, turn_key: str) -> None:
 
 
 def record_run(workspace: str, project: str, *, title: str, prompt: str, summary: str,
-               actions: str, tags: str, session: str = "") -> subprocess.CompletedProcess:
+               actions: str, tags: str, session: str = "", decisions: str = "") -> subprocess.CompletedProcess:
     cmd = [
         obmem_bin(), "record-run",
         "--project", project,
-        "--title", truncate(redact_secrets(title), 80),
-        "--prompt", truncate(redact_secrets(prompt), 3000),
-        "--summary", truncate(redact_secrets(summary), 3000),
-        "--actions", truncate(redact_secrets(actions), 1000),
+        # "=": text that starts with a dash would otherwise read as an option and lose the note.
+        "--title=" + truncate(redact_secrets(title), 80),
+        "--prompt=" + truncate(redact_secrets(prompt), 3000),
+        "--summary=" + truncate(redact_secrets(summary), 3000),
+        "--actions=" + truncate(redact_secrets(actions), 1000),
         "--tags", tags,
         "--workspace", workspace,
         # Captured turns are titled after the message that started them, so
         # title-matched links would join notes by sender, not topic.
         "--no-auto-relate",
     ]
+    if decisions:
+        cmd.append("--decisions=" + truncate(redact_secrets(decisions), 600))
     # Through the environment, not a flag: an older obmem without --session would
     # reject the flag and lose the note; it simply ignores the variable.
     env = {**os.environ, "OBMEM_SESSION_ID": session} if session else None

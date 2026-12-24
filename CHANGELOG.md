@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- **Two saves with the same title in the same minute are both kept.** The
+  second one was reported as recorded but never written, because its note had
+  the same file name. This also holds for sessions saving at the same moment,
+  which could also crash on the settings file while another save rewrote it.
+
+- **Secrets are redacted before text is cut to length.** A key that crossed the
+  cut in a reply or a compaction summary left its first half in the note.
+
+- **Secrets in JSON are redacted.** `"password": "..."` was saved as it was,
+  because of the quote after the name.
+
+- **Text that starts with a dash no longer loses the note or the search.** The
+  hooks passed it to `obmem` in a form that read as an option.
+
+- **One compaction note per session per day.** Every compaction left its own
+  run note, though each summary restates the session so far; in one busy vault
+  that was 1,342 notes in a month from 164 session-days. A later compaction the
+  same day now replaces the summary in the session's note and keeps the earlier
+  titles as a list. Lists of recent work use the time of that last rewrite, and
+  Run Log, MOC and Related entries describe the new summary.
+  Compaction notes and ordinary notes no longer merge into
+  each other. The list of recent requests saved when no summary is found never
+  replaces a real summary; it gets a note of its own. `--no-merge` still forces a new note.
+
+- **Compaction summaries without colons are read by section.** Claude Code now
+  often writes `1. **Primary Request and Intent**` or `## 1. ...` with no colon,
+  which the parser missed: the note then had no title and only the start of the
+  raw text or a stray section. On 1,518 recent summaries, untitled ones went
+  from 451 to 5 and ones with all five kept sections from 1,037 to 1,417.
+
+- **Subagent reports are no longer searched.** Newer Claude Code versions wrap
+  them in an `<agent-message>` tag, which the existing skip rule did not match,
+  so their file names and line numbers were used as search words.
+
+- **Stop notes store what was asked, not the wrapper.** A turn that began with
+  a continued-session summary stored about 3,000 characters of that summary as
+  its prompt; it now stores the last typed request. Other wrapper prompts are
+  cut to 500 characters. A title no longer comes from an opening "The suite is
+  running." when a later sentence says more. An optional `answer-prompts.txt`
+  lets tools with approval buttons have the question and answer saved as a
+  decision.
+
 - **Hook messages to Claude use plain sentences.** The SessionStart and
   prompt hooks no longer say "MANDATORY" or "WARNING"; each instruction now
   states the step and its reason (load the skill because it holds the recall
