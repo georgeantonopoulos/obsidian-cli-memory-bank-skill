@@ -112,7 +112,7 @@ If you already have hooks configured for these events, append the new hook group
 
 ### Windows
 
-Run the copy commands above in Git Bash, from a clone of this repository. Windows often has no working `python3` command (it may open the Microsoft Store instead), so write `py` instead of `python3` in each hook command:
+Run the copy commands above in Git Bash, from a clone of this repository (`git clone https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-skill.git`, then `cd obsidian-cli-memory-bank-skill`). Windows often has no working `python3` command (it may open the Microsoft Store instead), so write `py` instead of `python3` in each hook command:
 
 ```json
 "command": "py ~/.claude/hooks/obsidian_preprompt_hook.py"

@@ -38,7 +38,8 @@
   hidden `._name.md` file beside each note there. They were counted as notes,
   and saving or compacting crashed when one was read. One limit stays: some
   network drives let two programs hold the same lock, so two saves to the same
-  note at the same moment can still overwrite each other.
+  note at the same moment can still overwrite each other (see Known Limits in
+  the README).
 
 - **Windows works, and is tested on every change.** Notes were saved with
   Windows line endings, which later updates did not recognise: a session kept a

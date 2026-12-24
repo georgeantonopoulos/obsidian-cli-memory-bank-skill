@@ -32,10 +32,10 @@ AI agent memory, Obsidian automation, local knowledge management, coding assista
 - **Run logging** — Records each agent session as a structured note: what was asked, what changed, why, and what's still open.
 - **Memory compaction** — Distills noisy `Runs/` history into `Current Memory`, topic notes, and archived evidence notes without deleting raw sources.
 - **Context retrieval** — Searches the vault before answering so prior decisions and context surface automatically.
-- **Recall from other projects** — When the best match belongs to another project, the prompt hook adds that one note too.
-- **Recent work by date** — Ask "what did we work on lately?" and the hook lists the newest sessions across all projects instead of matching keywords.
-- **One note per session per day for compactions** — Each later compaction replaces the summary in the same note, so a long session doesn't fill the vault with near-copies.
-- **Clicked answers saved as decisions (optional)** — If a tool of yours sends button answers as prompts, tell the hook their wording and the question and answer go to the decision log. See [`answer-prompts.txt`](claude-code/INSTALL.md#what-the-hooks-do).
+- **Recall from other projects** (Claude Code hooks) — When the best match for your prompt belongs to another project, that one note is added too.
+- **Recent work by date** (Claude Code hooks) — Ask "what did we work on lately?" to get the newest sessions across all projects, listed by date.
+- **One note per session per day for compactions** (Claude Code hooks) — Each later compaction replaces the summary in the same note, so a long session doesn't fill the vault with near-copies.
+- **Clicked answers saved as decisions** (Claude Code hooks, optional) — Some tools send the button you clicked to Claude as a prompt. Describe that wording in `answer-prompts.txt`, and each question and answer is saved to the decision log. [Setup](claude-code/INSTALL.md#what-the-hooks-do).
 - **Graph hygiene** — Audits for unresolved links, active-memory orphan notes, dead ends, and backlink coverage; cold `Archive/` evidence is excluded from orphan counts.
 
 ## How It Helps Discovery
@@ -60,7 +60,7 @@ pipx install git+https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-
 obmem doctor
 ```
 
-On Windows, in PowerShell, then open a new terminal:
+On Windows, install [Git](https://git-scm.com/) and Python first, then run this in PowerShell:
 
 ```powershell
 py -m pip install --user pipx
@@ -68,7 +68,7 @@ py -m pipx ensurepath
 py -m pipx install git+https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-skill.git
 ```
 
-The install needs [Git](https://git-scm.com/). For the Claude Code hooks on Windows, see [`claude-code/INSTALL.md`](claude-code/INSTALL.md#windows).
+Open a new terminal so `obmem` is found, and check it with `obmem doctor`. For the Claude Code hooks on Windows, see [`claude-code/INSTALL.md`](claude-code/INSTALL.md#windows).
 
 **Requirements**: macOS, Linux or Windows, Python 3.10+ and write access to the vault folder. `obmem` uses file-backed vault
 operations for create, append, read, search, and audit, so Obsidian desktop does not need to be
