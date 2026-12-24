@@ -134,7 +134,7 @@ def main() -> int:
     try:
         result = subprocess.run(
             [obmem_bin(), "doctor", "--workspace", workspace],
-            text=True, capture_output=True, check=False, timeout=30,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=30,
         )
         returncode, stdout, stderr = result.returncode, result.stdout, result.stderr
     except (OSError, subprocess.SubprocessError) as exc:

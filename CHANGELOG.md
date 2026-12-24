@@ -30,7 +30,7 @@
 - **Notes from other projects have to be relevant, not just share words.** The
   prompt hook adds one note from another project when it ranks above this
   project's own. With Jev on, it now needs a relevance of 0.75, no more than 0.1
-  below this project's best note. On 80 real prompts it added 9 such notes
+  below this project's best note. On 80 real prompts it added 10 such notes
   instead of 13, and on 39 questions about another project it still found 27 of
   the 28 right notes.
 
@@ -38,12 +38,19 @@
   hidden `._name.md` file beside each note there. They were counted as notes,
   and saving or compacting crashed when one was read.
 
-- **Compaction updates links on Windows.** Windows refuses to replace a note
-  that is open, so notes linking to an archived run silently kept the old link.
-  The note is now written in place when the replacement is refused.
+- **Windows works, and is tested on every change.** Notes were saved with
+  Windows line endings, which later updates did not recognise: a session kept a
+  note for every compaction, and replaced summaries kept old lines. Windows also
+  refuses to replace a note that is open, so links to archived runs stayed old;
+  such a note is now written in place. Simultaneous saves take a lock there too,
+  and accents, arrows and other non-English text survive the command and hooks.
+  Notes that already have Windows line endings are updated correctly everywhere.
+
+- **An appended line lands before the note is unlocked.** It could be written
+  just after, over the change of a session that was waiting.
 
 - **A damaged settings file is reported, not a crash.** `obmem` names the file
-  and leaves it as it is. An empty one counts as no settings.
+  and leaves it as it is, also when it is empty or not UTF-8.
 
 - **Compaction summaries without colons are read by section.** Claude Code now
   often writes `1. **Primary Request and Intent**` or `## 1. ...` with no colon,

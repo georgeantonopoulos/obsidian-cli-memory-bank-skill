@@ -13,10 +13,14 @@ import json
 import math
 import os
 
-try:  # advisory file locks; not available on Windows, where writes go unlocked
+try:  # advisory file locks
     import fcntl
-except ImportError:  # pragma: no cover
+except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import plistlib
 import posixpath
 import re
@@ -210,6 +214,17 @@ def normalize_workspace(path: Path) -> str:
     return str(path.resolve())
 
 
+def _while_in_use(action):
+    """Run ``action``; on Windows, try again for up to a second while another
+    process has the file open."""
+    for _ in range(100 if os.name == "nt" else 0):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.01)
+    return action()
+
+
 def _md_files(folder: Path, pattern: str = "*.md", *, deep: bool = False) -> Iterator[Path]:
     """The notes in ``folder``, with ``deep`` also below it. Every listing goes
     through here: on drives without extended attributes (WebDAV, exFAT, many
@@ -239,14 +254,19 @@ class ConfigStore:
                 "audit_every_runs": DEFAULT_AUDIT_EVERY_RUNS,
                 "run_counters": {},
             }
-        text = self.state_file.read_text(encoding="utf-8", errors="replace")
-        try:
-            data = json.loads(text) if text.strip() else {}
-        except json.JSONDecodeError as exc:
-            data = exc
-        if not isinstance(data, dict):
+        for wait in (0.02, 0.05, 0.1, 0.2, 0):
+            try:
+                data = json.loads(_while_in_use(self.state_file.read_bytes).decode("utf-8-sig"))
+                why = "" if isinstance(data, dict) else "not an object"
+            except json.JSONDecodeError as exc:
+                why = f"line {exc.lineno}: {exc.msg}"
+            except UnicodeDecodeError:
+                why = "not UTF-8 text"
+            if not why:
+                break
+            time.sleep(wait)  # another obmem may be halfway through writing it
+        else:
             # Never start over from defaults: the next save would drop every saved vault.
-            why = f"line {data.lineno}: {data.msg}" if isinstance(data, json.JSONDecodeError) else "not an object"
             raise SystemExit(f"Settings file is not valid JSON ({why}): {self.state_file}\n"
                              "Fix it, or move it away and run obmem set-vault again.")
         if "workspace_vaults" not in data or not isinstance(data["workspace_vaults"], dict):
@@ -277,11 +297,11 @@ class ConfigStore:
         try:
             with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
                 out.write(text)
-            os.replace(temp, target)
+            _while_in_use(lambda: os.replace(temp, target))
         except PermissionError:
-            # The folder is read-only, or (Windows) another process has the file
-            # open and it cannot be replaced: write in place.
-            target.write_text(text, encoding="utf-8")
+            # The folder is read-only, or another process keeps the file open
+            # (Windows) and it cannot be replaced: write in place.
+            target.write_text(text, encoding="utf-8", newline="\n")
         finally:
             with contextlib.suppress(OSError):
                 temp.unlink()
@@ -456,7 +476,7 @@ class ObsidianCLI:
             completed = subprocess.run(
                 cmd,
                 cwd=self.vault_path,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -539,7 +559,7 @@ class ObsidianCLI:
         if absolute.exists() and not overwrite:
             return f"exists:{relative_path.as_posix()}"
         absolute.parent.mkdir(parents=True, exist_ok=True)
-        absolute.write_text(content, encoding="utf-8")
+        absolute.write_text(content, encoding="utf-8", newline="\n")
         return f"created:{relative_path.as_posix()}"
 
     def append_file(self, relative_path: Path, content: str) -> str:
@@ -633,7 +653,7 @@ class ObsidianCLI:
         counts: Dict[str, int] = {}
         sources: Dict[str, List[str]] = {}
         for note in self._audit_notes(scope):
-            body = note.read_text(encoding="utf-8")
+            body = note.read_text(encoding="utf-8", errors="replace")
             relative = note.resolve().relative_to(self.vault_path.resolve())
             base = Path(relative.parent.as_posix().casefold())
             for target in _extract_wikilinks(body, preserve_paths=True):
@@ -707,7 +727,7 @@ class ObsidianCLI:
         absolute = self.vault_path / relative_path
         absolute.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with open(absolute, "x", encoding="utf-8") as handle:
+            with open(absolute, "x", encoding="utf-8", newline="\n") as handle:
                 handle.write(content)
         except FileExistsError:
             return False
@@ -726,7 +746,7 @@ class ObsidianCLI:
             )
         except RuntimeError:
             absolute.parent.mkdir(parents=True, exist_ok=True)
-            absolute.write_text(content, encoding="utf-8")
+            absolute.write_text(content, encoding="utf-8", newline="\n")
             return f"created (direct write):{relative_path.as_posix()}"
 
     def append(self, relative_path: Path, content: str) -> str:
@@ -1606,7 +1626,7 @@ def ensure_related_link(
     updated = _append_to_related_section(body, _related_entry(target_stem, reason))
     if not updated.endswith("\n"):
         updated += "\n"
-    absolute.write_text(updated, encoding="utf-8")
+    absolute.write_text(updated, encoding="utf-8", newline="\n")
     return f"linked:{note_path.as_posix()} ← [[{target_stem}]]"
 
 
@@ -1655,7 +1675,7 @@ def remove_related_link(cli: ObsidianCLI, note_path: Path, target_stem: str) -> 
         removed = removed or legacy_removed
     if not removed:
         return f"absent:{note_path.as_posix()} (no [[{target_stem}]] entry)"
-    absolute.write_text(updated, encoding="utf-8")
+    absolute.write_text(updated, encoding="utf-8", newline="\n")
     return f"unlinked:{note_path.as_posix()} ↛ [[{target_stem}]]"
 
 
@@ -2354,7 +2374,7 @@ def _write_note(cli: ObsidianCLI, relative_path: Path, content: str) -> str:
     absolute.parent.mkdir(parents=True, exist_ok=True)
     if not content.endswith("\n"):
         content += "\n"
-    absolute.write_text(content, encoding="utf-8")
+    absolute.write_text(content, encoding="utf-8", newline="\n")
     return f"wrote:{relative_path.as_posix()}"
 
 
@@ -2600,7 +2620,7 @@ def _archive_runs(
             topic_for_run.get(run.path, []),
         )
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(archived_body, encoding="utf-8")
+        dest_abs.write_text(archived_body, encoding="utf-8", newline="\n")
         if dest_abs != source_abs:
             source_abs.unlink()
         moved.append((source_rel, dest))
@@ -2642,7 +2662,7 @@ def _archive_stale_topics(
         body = body.rstrip() + "\n\n## Archived Topic\n"
         body += f"- Superseded by {_wikilink(compaction_path)}.\n"
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(body, encoding="utf-8")
+        dest_abs.write_text(body, encoding="utf-8", newline="\n")
         topic_abs.unlink()
         archived += 1
     return archived
@@ -2662,7 +2682,7 @@ def _remove_lines_linking_stems(cli: ObsidianCLI, relative_path: Path, stems: se
             continue
         kept.append(line)
     if removed and not cli.dry_run:
-        absolute.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8")
+        absolute.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8", newline="\n")
     return removed
 
 
@@ -2693,31 +2713,57 @@ def _link_key(target: str) -> str:
 
 
 class _note_lock:
-    """Exclusive advisory lock on an open note (no-op where fcntl is missing or
-    the file system has no locks, as on some network drives).
+    """Exclusive lock on an open note (no-op where the file system has no
+    locks, as on some network drives; a few only pretend to have them).
 
     Taken by ``append_file`` and by link rewrites during compaction. Other
     obmem writers (Related-link weaving, index line edits) and other programs
     such as the Obsidian app don't take it, so it narrows lost-update races
     between obmem sessions rather than ruling them out."""
 
+    # Windows locks a range of bytes, and other programs cannot read that range:
+    # lock one byte far past the end of any note.
+    _BYTE = 0x7FFFFFFE
+
     def __init__(self, handle) -> None:
         self.handle = handle
         self.locked = False
 
+    def _windows(self, mode: int) -> None:
+        fd = self.handle.fileno()
+        position = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            os.lseek(fd, self._BYTE, os.SEEK_SET)
+            msvcrt.locking(fd, mode, 1)
+        finally:
+            os.lseek(fd, position, os.SEEK_SET)
+
     def __enter__(self) -> "_note_lock":
-        if fcntl is not None:
-            try:
+        try:
+            if fcntl is not None:
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
                 self.locked = True
-            except OSError as exc:
-                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS):
-                    raise
+            while msvcrt is not None and not self.locked:
+                try:
+                    self._windows(msvcrt.LK_NBLCK)
+                    self.locked = True
+                except PermissionError:  # someone else has it
+                    time.sleep(0.01)
+        except OSError as exc:
+            # EINVAL is what Windows answers for a drive without locks.
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL):
+                raise
         return self
 
     def __exit__(self, *exc) -> None:
-        if self.locked:
+        if not self.locked:
+            return
+        self.locked = False
+        self.handle.flush()  # what was written has to land before the next one reads
+        if fcntl is not None:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        else:
+            self._windows(msvcrt.LK_UNLCK)
 
 
 def _open_locked(path: Path, mode: str):
@@ -2728,6 +2774,7 @@ def _open_locked(path: Path, mode: str):
         lock = _note_lock(handle)
         lock.__enter__()
         try:
+            # Windows does not let anyone replace a file we hold open.
             if fcntl is None or os.fstat(handle.fileno()).st_ino == os.stat(path).st_ino:
                 return handle, lock
         except OSError:
@@ -2747,41 +2794,60 @@ def _rewrite_note(path: Path, transform) -> int:
     except OSError:
         return 0
     try:
-        body = handle.read().decode("utf-8")
-        updated, count = transform(body)
-        if not count or updated == body:
-            return 0
         temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with temp.open("wb") as out:
-            out.write(updated.encode("utf-8"))
-            out.flush()
-            os.fsync(out.fileno())
-        try:
-            os.replace(temp, path)
-        except OSError as exc:
-            # Windows refuses to replace a file that is open, and ours is (network
-            # drives can too, while an appender has it). Write into it instead; the
-            # full text stays in the temp file until that is done.
-            in_use = isinstance(exc, PermissionError) or exc.errno == errno.EBUSY
+        for _ in range(5):
+            before = path.read_bytes()
+            raw = before.decode("utf-8")
+            body = raw.replace("\r\n", "\n")  # the transforms match on plain line feeds
+            updated, count = transform(body)
+            if not count or updated == body:
+                return 0
+            if "\r\n" in raw and raw.count("\r\n") == raw.count("\n"):  # a Windows note stays one
+                updated = updated.replace("\n", "\r\n")
+            after = updated.encode("utf-8")
             try:
-                target = path.open("r+b") if in_use else None
-            except OSError:
-                target = None
-            if target is None:
-                temp.unlink()
-                raise
-            with target:
-                target.write(updated.encode("utf-8"))
-                target.truncate()
-                target.flush()
-                os.fsync(target.fileno())
-            temp.unlink()
-        return count
+                with temp.open("wb") as out:
+                    out.write(after)
+                    out.flush()
+                    os.fsync(out.fileno())
+                # On a drive without working locks another session may have added
+                # a line meanwhile: start again from the note as it is now.
+                if path.read_bytes() != before:
+                    continue
+                try:
+                    os.replace(temp, path)
+                except OSError as exc:
+                    # Windows refuses to replace a file that is open, and ours is
+                    # (network drives can too, while an appender has it).
+                    if not (isinstance(exc, PermissionError) or exc.errno == errno.EBUSY):
+                        raise
+                    _write_in_place(path, before, after)
+                return count
+            finally:
+                with contextlib.suppress(OSError):
+                    temp.unlink()
+        return 0
     except (OSError, UnicodeDecodeError):
         return 0
     finally:
         lock.__exit__()
         handle.close()
+
+
+def _write_in_place(path: Path, before: bytes, after: bytes) -> None:
+    """Overwrite an open note; put the old text back if that fails halfway."""
+    def write(text: bytes) -> None:
+        with path.open("r+b") as target:
+            target.write(text)
+            target.truncate()
+            target.flush()
+            os.fsync(target.fileno())
+
+    try:
+        write(after)
+    except OSError:
+        write(before)
+        raise
 
 
 def _outside_code(body: str, replace) -> str:
@@ -2860,7 +2926,7 @@ def _archive_old_compactions(
         body += f"- Superseded by {_wikilink(compaction_path)}.\n"
         dest_abs = cli.vault_path / dest
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(body, encoding="utf-8")
+        dest_abs.write_text(body, encoding="utf-8", newline="\n")
         report_abs.unlink()
     return archived
 
@@ -3096,7 +3162,7 @@ def _retarget_run_links(cli: ObsidianCLI, relative_path: Path, moved: List[Tuple
     body = absolute.read_text(encoding="utf-8")
     updated = re.sub(r"\[\[([^\]|#]+)(?:\|([^\]]*))?\]\]", _retarget, body)
     if retargeted and not cli.dry_run:
-        absolute.write_text(updated, encoding="utf-8")
+        absolute.write_text(updated, encoding="utf-8", newline="\n")
     return retargeted
 
 
@@ -3110,7 +3176,7 @@ def _append_unique_line(cli: ObsidianCLI, relative_path: Path, line: str) -> Non
     if line in body:
         return
     separator = "" if body.endswith("\n") else "\n"
-    absolute.write_text(body + separator + line + "\n", encoding="utf-8")
+    absolute.write_text(body + separator + line + "\n", encoding="utf-8", newline="\n")
 
 
 def _collect_uncompacted_runs(
@@ -4579,7 +4645,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
 
             updated = link_line.sub(strip, text)
             if updated != text:
-                note.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                note.write_text(updated, encoding="utf-8", newline="\n", errors="surrogateescape")
         for name in gone:
             (project_dir / f"{name}.md").unlink()
     return removed, kept
@@ -4990,6 +5056,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):  # notes are UTF-8; a Windows pipe is not
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args()
     try:

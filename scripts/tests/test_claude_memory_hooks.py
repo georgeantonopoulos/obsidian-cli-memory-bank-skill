@@ -831,6 +831,18 @@ Progress uses measured counts.
         self.assertTrue(pick("0.90", "0.95"))  # about as relevant
         self.assertFalse(pick("0.80", "0.60", "0.97"))
         self.assertFalse(pick("0.56"))  # shared words, loosely related
+        self.assertTrue(pick("0.83", "0.93"))  # exactly the allowed distance
+
+        weak = "  Project Memory/a/Topics/Weak.md (score 900; Jev 0.56; best)"
+        good = "  Project Memory/b/Topics/Good.md (score 300; Jev 0.98)"
+        self.assertEqual(HOOK._other_project_hit(f"{weak}\n{good}", "Demo"), good)
+        # This project's copies of memory files are not shown, so they set no bar.
+        copy = "  Project Memory/demo/Topics/memory-sync-x.md (score 9; Jev 0.99)"
+        self.assertEqual(HOOK._other_project_hit("  Project Memory/b/N.md (score 3; Jev 0.85)", "Demo", copy)[:20],
+                         "  Project Memory/b/N")
+        # Jev ranked this project's notes but did not answer for all projects.
+        ours = "  Project Memory/demo/Topics/N.md (score 9; Jev 0.60)"
+        self.assertEqual(HOOK._other_project_hit("  Project Memory/b/N.md (score 300)", "Demo", ours), "")
 
     def test_jev_min_env_override_is_clamped(self) -> None:
         with patch.dict(os.environ, {"OBMEM_JEV_MIN": "0.5"}):

@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+# Claude, obmem and the notes all speak UTF-8; pipes on Windows do not by default.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if isinstance(_stream, io.TextIOWrapper):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def hook_notice(prefix: str, message: str) -> None:
@@ -107,7 +113,7 @@ def content_to_text(content: Any) -> str:
 def run_obsidian_memory(skill_repo: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
     script = skill_repo / "scripts" / "obsidian_memory.py"
     cmd = ["python3", str(script), *args]
-    return subprocess.run(cmd, text=True, capture_output=True, check=False)
+    return subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True, check=False)
 
 
 def extract_recorded_note_path(output: str) -> str:

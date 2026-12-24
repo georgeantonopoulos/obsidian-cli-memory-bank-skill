@@ -28,5 +28,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # The tests read their own files as UTF-8; test_end_to_end.py runs the
+      # command and hooks with the platform's own encoding.
       - name: Run unit tests
+        env:
+          PYTHONUTF8: "1"
         run: python -m unittest discover -s scripts/tests -p 'test_*.py' -v

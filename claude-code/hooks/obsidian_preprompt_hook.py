@@ -534,7 +534,7 @@ def _note_title(path: Path) -> str:
 def _vault_path(workspace: str) -> Path | None:
     try:
         result = subprocess.run([obmem_bin(), "show-vault", "--workspace", workspace],
-                                text=True, capture_output=True, check=False, timeout=_STEP_TIMEOUT)
+                                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_STEP_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return None
     text = result.stdout.strip() if result.returncode == 0 else ""
@@ -701,7 +701,7 @@ def _note_excerpts(selected_hits: str, workspace: str, query: str = "", other: s
             # anywhere in it; what is pasted in stays within its limit.
             result = subprocess.run(
                 [obmem_bin(), "read-note", "--path", path, "--full", "--workspace", workspace],
-                text=True, capture_output=True, check=False, timeout=_STEP_TIMEOUT,
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_STEP_TIMEOUT,
             )
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -751,7 +751,7 @@ def _search(project: str | None, query: str, intent: str, workspace: str, env: d
             [obmem_bin(), "search", *scope, "--query", query,
              "--intent=" + intent, "--min-jev", f"{_jev_min():.2f}",
              "--limit", str(_CANDIDATE_LIMIT), "--workspace", workspace],
-            text=True, capture_output=True, check=False, timeout=_SEARCH_TIMEOUT, env=env,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_SEARCH_TIMEOUT, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -768,6 +768,11 @@ def _hit_jev(line: str) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _never_shown(hit: str) -> bool:
+    match = _SEARCH_HIT_RE.match(hit)
+    return bool(match and (_MEMORY_COPY_RE.search(match.group(1)) or _LOW_VALUE_RE.search(match.group(1))))
+
+
 def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
     """Another project's note, when it outranks every note of this project.
 
@@ -779,9 +784,12 @@ def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
     note in ``own`` (this project's hits): the list order counts shared words
     too, which let a loosely related note in above a better one from here.
     """
+    scores = [score for hit in own.splitlines()
+              if (score := _hit_jev(hit)) is not None and not _never_shown(hit)]
+    needed = max([_OTHER_PROJECT_JEV_MIN, *(score - _OTHER_PROJECT_JEV_SLACK for score in scores)])
     for line in everywhere.splitlines():
         match = _SEARCH_HIT_RE.match(line)
-        if not match or _MEMORY_COPY_RE.search(match.group(1)) or _LOW_VALUE_RE.search(match.group(1)):
+        if not match or _never_shown(line):
             continue
         parts = match.group(1).split("/")
         if len(parts) < 3:
@@ -789,10 +797,9 @@ def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
         if _folder_key(parts[1]) == _folder_key(project):
             return ""
         jev = _hit_jev(line)
-        if jev is not None:
-            best = max((_hit_jev(hit) or 0.0 for hit in own.splitlines()), default=0.0)
-            if jev < _OTHER_PROJECT_JEV_MIN or jev < best - _OTHER_PROJECT_JEV_SLACK:
-                return ""
+        # No score here but scores in ``own``: Jev did not answer this time.
+        if (jev is None and scores) or (jev is not None and round(needed - jev, 6) > 0):
+            continue
         return line
     return ""
 
