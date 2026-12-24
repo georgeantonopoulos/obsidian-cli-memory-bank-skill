@@ -8,6 +8,7 @@ REPO = Path(__file__).resolve().parents[2]
 INSTALL = REPO / "antigravity" / "install.sh"
 
 
+@unittest.skipIf(os.name == "nt", "the installer is a bash script")
 class SandboxSafeInstallTests(unittest.TestCase):
     def _run(self, editable: bool, user_config: bool = False, with_pipx: bool = True):
         tmp = Path(tempfile.mkdtemp())

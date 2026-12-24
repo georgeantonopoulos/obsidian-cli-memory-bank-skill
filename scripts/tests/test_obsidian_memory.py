@@ -268,10 +268,21 @@ class ObsidianMemoryTests(unittest.TestCase):
             self._compaction(vault, "Compaction summary: demo", fallback + "fix one")
             self._compaction(vault, "Compaction summary: demo", fallback + "fix two")
             texts = sorted(p.read_text() for p in runs.glob("*.md"))
-            self.assertEqual(len(texts), 2)
-            self.assertIn("The full state of the work.", "".join(texts))
-            self.assertIn("- fix two", "".join(texts))
-            self.assertNotIn("- fix one", "".join(texts))
+            self.assertEqual(len(texts), 1)
+            self.assertIn("# Compaction: export", texts[0])
+            self.assertIn("The full state of the work.", texts[0])
+            self.assertIn("- fix two", texts[0])
+            self.assertNotIn("- fix one", texts[0])
+            memory = obsidian_memory._parse_run_memory(vault, next(runs.glob("*.md")).relative_to(vault))
+            self.assertIn("The full state of the work.", memory.summary)
+            self.assertIn("- fix two", memory.summary)  # so compact-project sees them
+            # The next summary covers those requests, so they go with the old one.
+            self._compaction(vault, "Compaction: import", "The newer state.")
+            texts = [p.read_text() for p in runs.glob("*.md")]
+            self.assertEqual(len(texts), 1)
+            self.assertIn("## Summary\nThe newer state.\n\n## Actions Taken\n", texts[0])
+            self.assertNotIn("- fix two", texts[0])
+            self.assertIn("Compaction: export", texts[0].split("## Earlier Compactions")[1])
 
     def test_summary_quoting_the_note_headings_is_replaced_whole(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -310,7 +321,7 @@ class ObsidianMemoryTests(unittest.TestCase):
             note = next((vault / "Project Memory/demo/Runs").glob("*.md"))
             self._compaction(vault, "Compaction: export", "The full state of the work.")
             late = argparse.Namespace(title="Compaction summary: demo", summary=fallback)
-            self.assertFalse(obsidian_memory._replace_compaction(note, late))
+            self.assertTrue(obsidian_memory._replace_compaction(note, late))
             self.assertIn("The full state of the work.", note.read_text())
 
     def test_simultaneous_state_updates_are_all_counted_and_never_read_half_written(self) -> None:
@@ -327,12 +338,52 @@ class ObsidianMemoryTests(unittest.TestCase):
                 vaults = list(pool.map(bump, range(80)))
             self.assertEqual(set(vaults), {str(Path(tmp).resolve())})
             self.assertEqual(obsidian_memory.ConfigStore(state).bump_run_counter(Path(tmp), "demo"), 81)
-            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":  # Windows has no such permission bits
+                self.assertEqual(state.stat().st_mode & 0o777, 0o600)
             self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
 
+    def test_companion_files_of_macos_are_not_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            self._compaction(vault, "Compaction: one", "State one.")
+            for note in list(vault.rglob("*.md")):
+                note.with_name(f"._{note.name}").write_bytes(b"\x00\x05\x16\x07\xb0")
+            self._compaction(vault, "Compaction: two", "State two.")
+            notes = [p for p in runs.glob("*.md") if not p.name.startswith("._")]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("State two.", notes[0].read_text())
+            # Anything that lists notes another way would trip over these files again.
+            source = Path(obsidian_memory.__file__).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"glob\(f?[\"'][^\"'\n]*\.md", source), [])
+
+    def test_damaged_settings_file_is_reported_and_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            # Empty is what a save that was cut off, or is still running, leaves.
+            for text in (b'{"default_vault_path": "/vault"', b"[]", b"", b'{"default_vault_path": "/v/caf\xe9"}'):
+                state.write_bytes(text)
+                with self.subTest(text=text), self.assertRaises(SystemExit) as caught:
+                    obsidian_memory.ConfigStore(state).set_audit_every_runs(9)
+                self.assertIn(str(state), str(caught.exception))
+                self.assertEqual(state.read_bytes(), text)
+            state.write_text('{"default_vault_path": "/v/café"}', encoding="utf-8-sig")  # as Notepad saves it
+            self.assertEqual(obsidian_memory.ConfigStore(state).resolve_vault(None), "/v/café")
+
+    def test_settings_read_while_they_are_being_written(self) -> None:
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text("")
+            writer = threading.Timer(0.05, state.write_text, ['{"default_vault_path": "/vault"}'])
+            writer.start()
+            self.assertEqual(obsidian_memory.ConfigStore(state).resolve_vault(None), "/vault")
+            writer.join()
+
     def test_state_is_saved_where_replacing_or_locking_is_refused(self) -> None:
+        locks = (obsidian_memory.fcntl, "flock") if obsidian_memory.fcntl else (obsidian_memory.msvcrt, "locking")
         for module, name, error in ((os, "replace", PermissionError(13, "in use")),
-                                    (obsidian_memory.fcntl, "flock", OSError(errno.ENOTSUP, "no locks"))):
+                                    (*locks, OSError(errno.ENOTSUP, "no locks"))):
             with self.subTest(refused=name), tempfile.TemporaryDirectory() as tmp:
                 store = obsidian_memory.ConfigStore(Path(tmp) / "state.json")
                 with patch.object(module, name, side_effect=error):
@@ -684,7 +735,7 @@ class ObsidianMemoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
             note = self._wrapped_run(vault, summary="Fixed the export crash by clearing the stale cache.\ntitle: keep me")
-            note.write_bytes(note.read_bytes().replace(b"\n", b"\r\n"))
+            note.write_text(note.read_text(encoding="utf-8"), encoding="utf-8", newline="\r\n")
             obsidian_memory.retitle_wrapper_runs(ObsidianCLI(vault_path=vault, dry_run=False), [note.parent])
             body = (note.parent / f"{self._NEW_STEM}.md").read_bytes()
             self.assertIn(b"title: keep me\r\n", body)
@@ -962,6 +1013,7 @@ class ObsidianMemoryTests(unittest.TestCase):
             reset = store.bump_run_counter(workspace, "sequency")
             self.assertEqual(reset, 1)
 
+    @unittest.skipIf(os.name == "nt", "Windows has no such permission bits")
     def test_config_store_state_file_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -2238,35 +2290,148 @@ class RepointMovedLinksTests(unittest.TestCase):
             self.assertIn("```\n[[Project Memory/demo/Runs/x]]\n````", text)
             self.assertIn("Real: [[Project Memory/demo/Archive/Runs/x]]", text)
 
+    def test_rewrite_works_where_an_open_file_cannot_be_replaced(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "n.md"
+            note.write_text("see [[a much longer old name]]\n")
+            with patch("os.replace", side_effect=PermissionError("file is open")):
+                count = _rewrite_note(note, lambda t: (t.replace("a much longer old name", "new"), 1))
+            self.assertEqual(count, 1)
+            self.assertEqual(note.read_text(), "see [[new]]\n")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["n.md"])
+            # The write itself fails halfway: the old text comes back.
+            with patch("os.replace", side_effect=PermissionError("file is open")), \
+                    patch("os.fsync", side_effect=[None, OSError(errno.ENOSPC, "disk full"), None]):
+                self.assertEqual(_rewrite_note(note, lambda t: ("changed", 1)), 0)
+            self.assertEqual(note.read_text(), "see [[new]]\n")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["n.md"])
+
+    def test_a_torn_in_place_write_keeps_a_whole_copy(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        gone = OSError(errno.EIO, "drive gone")
+        for failures, whole, error in (([None, gone, gone], False, None),
+                                       ([None, KeyboardInterrupt(), None], True, KeyboardInterrupt)):
+            with self.subTest(whole=whole), tempfile.TemporaryDirectory() as tmp:
+                note = Path(tmp) / "n.md"
+                note.write_text("original\n")
+                err = io.StringIO()
+                with patch("os.replace", side_effect=PermissionError), patch("os.fsync", side_effect=failures), \
+                        contextlib.redirect_stderr(err), \
+                        self.assertRaises(error) if error else contextlib.nullcontext():
+                    self.assertEqual(_rewrite_note(note, lambda t: ("changed\n", 1)), 0)
+                copies = [p for p in Path(tmp).iterdir() if p != note]
+                if whole:
+                    self.assertEqual((note.read_text(), copies), ("original\n", []))
+                else:
+                    self.assertEqual([p.read_text() for p in copies], ["changed\n"])
+                    self.assertIn(str(copies[0]), err.getvalue())
+
+    def test_rewrite_keeps_a_line_added_while_the_replacement_is_refused(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "n.md"
+            note.write_text("see [[old]]\n")
+            calls = []
+
+            def refuse(*_):
+                if not calls:
+                    with note.open("a") as other:
+                        other.write("- appended\n")
+                calls.append(1)
+                raise PermissionError("in use")
+
+            with patch("os.replace", side_effect=refuse):
+                self.assertEqual(_rewrite_note(note, lambda t: (t.replace("old", "new"), 1)), 1)
+            self.assertEqual(note.read_text(), "see [[new]]\n- appended\n")
+
+    def test_a_drive_that_always_refuses_the_lock_does_not_hang(self) -> None:
+        clock = iter(range(0, 1000, 10))
+        locking = MagicMock(LK_NBLCK=1, LK_UNLCK=0)
+        locking.locking.side_effect = PermissionError("denied")
+        with tempfile.TemporaryFile() as handle, patch.object(obsidian_memory, "fcntl", None), \
+                patch.object(obsidian_memory, "msvcrt", locking), patch.object(obsidian_memory.time, "sleep"), \
+                patch.object(obsidian_memory.time, "monotonic", lambda: next(clock)):
+            with obsidian_memory._note_lock(handle) as lock:
+                self.assertFalse(lock.locked)
+
+    def test_audit_reads_past_a_note_that_is_not_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Project Memory" / "demo" / "Bad.md"
+            note.parent.mkdir(parents=True)
+            note.write_bytes(b"caf\xe9 [[x]]\n")
+            state = Path(tmp) / "state.json"
+            state.write_text(json.dumps({"default_vault_path": tmp}))
+            args = build_parser().parse_args(["audit", "--project", "demo"])
+            with patch.dict(os.environ, {"OBMEM_STATE_FILE": str(state)}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                args.func(args)
+            self.assertTrue(out.getvalue())
+
+    def test_rewrite_keeps_a_line_added_without_the_lock(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        for refused in (False, True):
+            with self.subTest(in_place=refused), tempfile.TemporaryDirectory() as tmp:
+                note = Path(tmp) / "n.md"
+                note.write_text("see [[old]]\n")
+                calls = []
+
+                def transform(text: str):
+                    if not calls:
+                        with note.open("a") as other:
+                            other.write("- appended\n")
+                    calls.append(text)
+                    return text.replace("old", "new"), 1
+
+                with patch("os.replace", side_effect=PermissionError) if refused else contextlib.nullcontext():
+                    self.assertEqual(_rewrite_note(note, transform), 1)
+                self.assertEqual(note.read_text(), "see [[new]]\n- appended\n")
+
     def test_append_during_a_rewrite_is_not_lost(self) -> None:
         import threading
-        from scripts.obsidian_memory import _rewrite_note, fcntl as lock_module
-        if lock_module is None:
-            self.skipTest("no advisory locks on this platform")
+        from scripts.obsidian_memory import _note_lock, _rewrite_note
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
             note = vault / "n.md"
             note.write_text("see [[old]]\n")
             cli = ObsidianCLI(vault_path=vault, dry_run=False)
-            holder = note.open("a+b")
-            lock_module.flock(holder.fileno(), lock_module.LOCK_EX)  # an appender is mid-write
-            worker = threading.Thread(target=_rewrite_note,
-                                      args=(note, lambda t: (t.replace("[[old]]", "[[new]]"), 1)))
-            worker.start()
-            holder.write(b"- appended by another session\n")
-            holder.flush()
-            lock_module.flock(holder.fileno(), lock_module.LOCK_UN)
-            holder.close()
+            with note.open("a+b") as holder:
+                with _note_lock(holder):  # an appender is mid-write
+                    worker = threading.Thread(target=_rewrite_note,
+                                              args=(note, lambda t: (t.replace("[[old]]", "[[new]]"), 1)))
+                    worker.start()
+                    # Not flushed here: the lock has to do that before it lets go.
+                    holder.write(b"- appended by another session\n")
             worker.join(5)
             cli.append_file(Path("n.md"), "- appended after\n")
             self.assertEqual(note.read_text(), "see [[new]]\n- appended by another session\n- appended after\n")
 
+    def test_notes_are_written_and_updated_with_any_line_endings(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        transform = lambda t: ("new\nx\n" if t == "old" else t.replace("## A\nold\n", "## A\nnew\n"), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "n.md"
+            for before, after in ((b"## A\nold\nx\n", b"## A\nnew\nx\n"),
+                                  (b"## A\r\nold\r\nx\r\n", b"## A\r\nnew\r\nx\r\n"),
+                                  (b"old", b"new\nx\n"),
+                                  (b"## A\r\nold\r\nx\n", b"## A\nnew\nx\n")):
+                note.write_bytes(before)
+                self.assertEqual(_rewrite_note(note, transform), 1)
+                self.assertEqual(note.read_bytes(), after)
+        # Without newline=, Windows writes \r\n; without encoding=, it reads its own code page.
+        root = Path(obsidian_memory.__file__).parent
+        for path in (root / "obsidian_memory.py", root / "hook_common.py", *(root.parent / "claude-code/hooks").glob("*.py")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                where = f"{path.name}:{number}"
+                if ".write_text(" in line and path.name == "obsidian_memory.py":
+                    self.assertIn('newline="\\n"', line, where)
+                if "text=True" in line:
+                    self.assertIn('encoding="utf-8"', line, where)
+
     def test_append_waiting_on_a_rewrite_lands_in_the_new_note(self) -> None:
         import threading
         import time
-        from scripts.obsidian_memory import _rewrite_note, fcntl as lock_module
-        if lock_module is None:
-            self.skipTest("no advisory locks on this platform")
+        from scripts.obsidian_memory import _rewrite_note
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
             note = vault / "n.md"

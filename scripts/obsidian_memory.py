@@ -13,10 +13,14 @@ import json
 import math
 import os
 
-try:  # advisory file locks; not available on Windows, where writes go unlocked
+try:  # advisory file locks
     import fcntl
-except ImportError:  # pragma: no cover
+except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import plistlib
 import posixpath
 import re
@@ -210,6 +214,26 @@ def normalize_workspace(path: Path) -> str:
     return str(path.resolve())
 
 
+def _while_in_use(action):
+    """Run ``action``; on Windows, try again for up to a second while another
+    process has the file open."""
+    for _ in range(100 if os.name == "nt" else 0):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.01)
+    return action()
+
+
+def _md_files(folder: Path, pattern: str = "*.md", *, deep: bool = False) -> Iterator[Path]:
+    """The notes in ``folder``, with ``deep`` also below it. Every listing goes
+    through here: on drives without extended attributes (WebDAV, exFAT, many
+    network shares) macOS keeps a binary ``._name.md`` file beside each note."""
+    for path in folder.rglob(pattern) if deep else folder.glob(pattern):
+        if not path.name.startswith("._"):
+            yield path
+
+
 class ConfigStore:
     def __init__(self, state_file: Optional[Path] = None) -> None:
         if state_file is None:
@@ -230,8 +254,21 @@ class ConfigStore:
                 "audit_every_runs": DEFAULT_AUDIT_EVERY_RUNS,
                 "run_counters": {},
             }
-        with self.state_file.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        for wait in (0.02, 0.05, 0.1, 0.2, 0):
+            try:
+                data = json.loads(_while_in_use(self.state_file.read_bytes).decode("utf-8-sig"))
+                why = "" if isinstance(data, dict) else "not an object"
+            except json.JSONDecodeError as exc:
+                why = f"line {exc.lineno}: {exc.msg}"
+            except UnicodeDecodeError:
+                why = "not UTF-8 text"
+            if not why:
+                break
+            time.sleep(wait)  # another obmem may be halfway through writing it
+        else:
+            # Never start over from defaults: the next save would drop every saved vault.
+            raise SystemExit(f"Settings file is not valid JSON ({why}): {self.state_file}\n"
+                             "Fix it, or move it away and run obmem set-vault again.")
         if "workspace_vaults" not in data or not isinstance(data["workspace_vaults"], dict):
             data["workspace_vaults"] = {}
         if "default_vault_path" not in data:
@@ -260,11 +297,11 @@ class ConfigStore:
         try:
             with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
                 out.write(text)
-            os.replace(temp, target)
+            _while_in_use(lambda: os.replace(temp, target))
         except PermissionError:
-            # The folder is read-only, or (Windows) another process has the file
-            # open and it cannot be replaced: write in place.
-            target.write_text(text, encoding="utf-8")
+            # The folder is read-only, or another process keeps the file open
+            # (Windows) and it cannot be replaced: write in place.
+            target.write_text(text, encoding="utf-8", newline="\n")
         finally:
             with contextlib.suppress(OSError):
                 temp.unlink()
@@ -439,7 +476,7 @@ class ObsidianCLI:
             completed = subprocess.run(
                 cmd,
                 cwd=self.vault_path,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -513,7 +550,7 @@ class ObsidianCLI:
             root = candidate
         if not root.exists():
             return []
-        return list(root.rglob("*.md"))
+        return list(_md_files(root, deep=True))
 
     def write_file(self, relative_path: Path, content: str, *, overwrite: bool) -> str:
         absolute = self.vault_path / relative_path
@@ -522,7 +559,7 @@ class ObsidianCLI:
         if absolute.exists() and not overwrite:
             return f"exists:{relative_path.as_posix()}"
         absolute.parent.mkdir(parents=True, exist_ok=True)
-        absolute.write_text(content, encoding="utf-8")
+        absolute.write_text(content, encoding="utf-8", newline="\n")
         return f"created:{relative_path.as_posix()}"
 
     def append_file(self, relative_path: Path, content: str) -> str:
@@ -616,7 +653,7 @@ class ObsidianCLI:
         counts: Dict[str, int] = {}
         sources: Dict[str, List[str]] = {}
         for note in self._audit_notes(scope):
-            body = note.read_text(encoding="utf-8")
+            body = note.read_text(encoding="utf-8", errors="replace")
             relative = note.resolve().relative_to(self.vault_path.resolve())
             base = Path(relative.parent.as_posix().casefold())
             for target in _extract_wikilinks(body, preserve_paths=True):
@@ -636,7 +673,7 @@ class ObsidianCLI:
         return "\n".join(lines)
 
     def audit_orphans(self, *, scope: Optional[Path] = None) -> str:
-        all_notes = list(self.vault_path.rglob("*.md"))
+        all_notes = list(_md_files(self.vault_path, deep=True))
         linked = _linked_note_stems(all_notes)
         orphans = []
         for note in self._audit_notes(scope):
@@ -657,7 +694,7 @@ class ObsidianCLI:
     def audit_deadends(self, *, scope: Optional[Path] = None) -> str:
         deadends: List[Path] = []
         for note in self._audit_notes(scope):
-            if not _extract_wikilinks(note.read_text(encoding="utf-8")):
+            if not _extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")):
                 deadends.append(note)
         if not deadends:
             return "0 dead-end note(s)."
@@ -671,10 +708,10 @@ class ObsidianCLI:
     def audit_backlinks(self, relative_path: Path, *, counts_only: bool) -> str:
         target = (self.vault_path / relative_path).stem
         backlinks: List[str] = []
-        for note in self.vault_path.rglob("*.md"):
+        for note in _md_files(self.vault_path, deep=True):
             if note.relative_to(self.vault_path) == relative_path:
                 continue
-            if target in _extract_wikilinks(note.read_text(encoding="utf-8")):
+            if target in _extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")):
                 backlinks.append(note.relative_to(self.vault_path).as_posix())
         if counts_only:
             return f"{len(backlinks)} backlink(s) to [[{target}]]."
@@ -690,7 +727,7 @@ class ObsidianCLI:
         absolute = self.vault_path / relative_path
         absolute.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with open(absolute, "x", encoding="utf-8") as handle:
+            with open(absolute, "x", encoding="utf-8", newline="\n") as handle:
                 handle.write(content)
         except FileExistsError:
             return False
@@ -709,7 +746,7 @@ class ObsidianCLI:
             )
         except RuntimeError:
             absolute.parent.mkdir(parents=True, exist_ok=True)
-            absolute.write_text(content, encoding="utf-8")
+            absolute.write_text(content, encoding="utf-8", newline="\n")
             return f"created (direct write):{relative_path.as_posix()}"
 
     def append(self, relative_path: Path, content: str) -> str:
@@ -994,7 +1031,7 @@ def _markdown_files(root: Path, vault: Path, *, skip_archive: bool) -> Iterator[
             subfolders[:] = [name for name in subfolders if name != "Archive"]
         subfolders.sort()
         for name in sorted(files):
-            if name.endswith(".md"):
+            if name.endswith(".md") and not name.startswith("._"):  # see _md_files
                 yield Path(folder) / name
 
 
@@ -1334,7 +1371,7 @@ def _without_dead_links(text: str, index: _NoteIndex) -> str:
 def _linked_note_stems(notes: List[Path]) -> set[str]:
     linked: set[str] = set()
     for note in notes:
-        linked.update(_extract_wikilinks(note.read_text(encoding="utf-8")))
+        linked.update(_extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")))
     return linked
 
 
@@ -1389,7 +1426,7 @@ def bootstrap_project(cli: ObsidianCLI, project: str) -> NotePaths:
     if project_dir.is_dir():
         canonical_homes = [
             candidate
-            for candidate in project_dir.glob("*.md")
+            for candidate in _md_files(project_dir)
             if candidate.name.casefold() == paths.home.name.casefold()
             or slugify(candidate.stem.removesuffix(" Home")) == paths.project_slug
         ]
@@ -1463,7 +1500,7 @@ def resolve_note_path(vault_path: Path, paths: NotePaths, reference: str) -> Opt
     for preferred in (project_abs / f"{target_stem}.md", project_abs / "Topics" / f"{target_stem}.md"):
         if preferred.is_file():
             return preferred.relative_to(vault_path)
-    matches = [p for p in project_abs.rglob("*.md") if p.stem == target_stem]
+    matches = [p for p in _md_files(project_abs, deep=True) if p.stem == target_stem]
     return matches[0].relative_to(vault_path) if len(matches) == 1 else None
 
 
@@ -1589,7 +1626,7 @@ def ensure_related_link(
     updated = _append_to_related_section(body, _related_entry(target_stem, reason))
     if not updated.endswith("\n"):
         updated += "\n"
-    absolute.write_text(updated, encoding="utf-8")
+    absolute.write_text(updated, encoding="utf-8", newline="\n")
     return f"linked:{note_path.as_posix()} ← [[{target_stem}]]"
 
 
@@ -1638,7 +1675,7 @@ def remove_related_link(cli: ObsidianCLI, note_path: Path, target_stem: str) -> 
         removed = removed or legacy_removed
     if not removed:
         return f"absent:{note_path.as_posix()} (no [[{target_stem}]] entry)"
-    absolute.write_text(updated, encoding="utf-8")
+    absolute.write_text(updated, encoding="utf-8", newline="\n")
     return f"unlinked:{note_path.as_posix()} ↛ [[{target_stem}]]"
 
 
@@ -2217,6 +2254,9 @@ def _parse_run_memory(
     actions = _section(body, "Actions Taken")
     decisions = _section(body, "Decisions")
     questions = _section(body, "Open Questions")
+    # Requests a compaction without a summary of its own left below this one.
+    since = _section(body, _SINCE_HEADING.removeprefix("## "))
+    summary = "\n".join(filter(None, [summary, since]))
     # Merged saves: the latest update states where the work ended up.
     updates = _run_updates(body)
     if updates:
@@ -2337,7 +2377,7 @@ def _write_note(cli: ObsidianCLI, relative_path: Path, content: str) -> str:
     absolute.parent.mkdir(parents=True, exist_ok=True)
     if not content.endswith("\n"):
         content += "\n"
-    absolute.write_text(content, encoding="utf-8")
+    absolute.write_text(content, encoding="utf-8", newline="\n")
     return f"wrote:{relative_path.as_posix()}"
 
 
@@ -2583,7 +2623,7 @@ def _archive_runs(
             topic_for_run.get(run.path, []),
         )
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(archived_body, encoding="utf-8")
+        dest_abs.write_text(archived_body, encoding="utf-8", newline="\n")
         if dest_abs != source_abs:
             source_abs.unlink()
         moved.append((source_rel, dest))
@@ -2604,7 +2644,7 @@ def _archive_stale_topics(
         return 0
     active_names = {path.name for path in active_topic_paths}
     archived = 0
-    for topic_abs in sorted(topics_dir.glob("*.md")):
+    for topic_abs in sorted(_md_files(topics_dir)):
         if topic_abs.name in active_names:
             continue
         source = topic_abs.relative_to(cli.vault_path)
@@ -2625,7 +2665,7 @@ def _archive_stale_topics(
         body = body.rstrip() + "\n\n## Archived Topic\n"
         body += f"- Superseded by {_wikilink(compaction_path)}.\n"
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(body, encoding="utf-8")
+        dest_abs.write_text(body, encoding="utf-8", newline="\n")
         topic_abs.unlink()
         archived += 1
     return archived
@@ -2645,7 +2685,7 @@ def _remove_lines_linking_stems(cli: ObsidianCLI, relative_path: Path, stems: se
             continue
         kept.append(line)
     if removed and not cli.dry_run:
-        absolute.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8")
+        absolute.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8", newline="\n")
     return removed
 
 
@@ -2676,31 +2716,60 @@ def _link_key(target: str) -> str:
 
 
 class _note_lock:
-    """Exclusive advisory lock on an open note (no-op where fcntl is missing or
-    the file system has no locks, as on some network drives).
+    """Exclusive lock on an open note (no-op where the file system has no
+    locks, as on some network drives; a few only pretend to have them).
 
     Taken by ``append_file`` and by link rewrites during compaction. Other
     obmem writers (Related-link weaving, index line edits) and other programs
     such as the Obsidian app don't take it, so it narrows lost-update races
     between obmem sessions rather than ruling them out."""
 
+    # Windows locks a range of bytes, and other programs cannot read that range:
+    # lock one byte far past the end of any note.
+    _BYTE = 0x7FFFFFFE
+
     def __init__(self, handle) -> None:
         self.handle = handle
         self.locked = False
 
+    def _windows(self, mode: int) -> None:
+        fd = self.handle.fileno()
+        position = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            os.lseek(fd, self._BYTE, os.SEEK_SET)
+            msvcrt.locking(fd, mode, 1)
+        finally:
+            os.lseek(fd, position, os.SEEK_SET)
+
     def __enter__(self) -> "_note_lock":
-        if fcntl is not None:
-            try:
+        try:
+            if fcntl is not None:
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
                 self.locked = True
-            except OSError as exc:
-                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS):
-                    raise
+            # Nobody holds it this long: a drive that always says no has no locks.
+            deadline = time.monotonic() + 30
+            while msvcrt is not None and not self.locked and time.monotonic() < deadline:
+                try:
+                    self._windows(msvcrt.LK_NBLCK)
+                    self.locked = True
+                except PermissionError:  # someone else has it
+                    time.sleep(0.01)
+        except OSError as exc:
+            # EINVAL is what Windows answers for a drive without locks; EBADF is
+            # what NFS on Linux answers for a file opened only for reading.
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL, errno.EBADF):
+                raise
         return self
 
     def __exit__(self, *exc) -> None:
-        if self.locked:
+        if not self.locked:
+            return
+        self.locked = False
+        self.handle.flush()  # what was written has to land before the next one reads
+        if fcntl is not None:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        else:
+            self._windows(msvcrt.LK_UNLCK)
 
 
 def _open_locked(path: Path, mode: str):
@@ -2711,6 +2780,7 @@ def _open_locked(path: Path, mode: str):
         lock = _note_lock(handle)
         lock.__enter__()
         try:
+            # Windows does not let anyone replace a file we hold open.
             if fcntl is None or os.fstat(handle.fileno()).st_ino == os.stat(path).st_ino:
                 return handle, lock
         except OSError:
@@ -2730,22 +2800,76 @@ def _rewrite_note(path: Path, transform) -> int:
     except OSError:
         return 0
     try:
-        body = handle.read().decode("utf-8")
-        updated, count = transform(body)
-        if not count or updated == body:
-            return 0
         temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with temp.open("wb") as out:
-            out.write(updated.encode("utf-8"))
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temp, path)
-        return count
+        for _ in range(5):
+            before = path.read_bytes()
+            raw = before.decode("utf-8")
+            body = raw.replace("\r\n", "\n")  # the transforms match on plain line feeds
+            updated, count = transform(body)
+            if not count or updated == body:
+                return 0
+            if "\r\n" in raw and raw.count("\r\n") == raw.count("\n"):  # a Windows note stays one
+                updated = updated.replace("\n", "\r\n")
+            after = updated.encode("utf-8")
+            torn = False
+            try:
+                with temp.open("wb") as out:
+                    out.write(after)
+                    out.flush()
+                    os.fsync(out.fileno())
+                # On a drive without working locks another session may have added
+                # a line meanwhile: start again from the note as it is now.
+                if path.read_bytes() != before:
+                    continue
+                try:
+                    os.replace(temp, path)
+                except OSError as exc:
+                    # Windows refuses to replace a file that is open, and ours is
+                    # (network drives can too, while an appender has it).
+                    if not (isinstance(exc, PermissionError) or exc.errno == errno.EBUSY):
+                        raise
+                    if path.read_bytes() != before:  # changed while we tried
+                        continue
+                    try:
+                        _write_in_place(path, before, after)
+                    except _TornNote:
+                        torn = True
+                        print(f"Could not finish writing {path}; its full text is in {temp}", file=sys.stderr)
+                        return 0
+                return count
+            finally:
+                if not torn:  # else the temp file is the only whole copy
+                    with contextlib.suppress(OSError):
+                        temp.unlink()
+        return 0
     except (OSError, UnicodeDecodeError):
         return 0
     finally:
         lock.__exit__()
         handle.close()
+
+
+class _TornNote(Exception):
+    """Neither the new nor the old text could be written whole."""
+
+
+def _write_in_place(path: Path, before: bytes, after: bytes) -> None:
+    """Overwrite an open note; put the old text back if that fails halfway."""
+    def write(text: bytes) -> None:
+        with path.open("r+b") as target:
+            target.write(text)
+            target.truncate()
+            target.flush()
+            os.fsync(target.fileno())
+
+    try:
+        write(after)
+    except BaseException:  # Ctrl-C too
+        try:
+            write(before)
+        except OSError as exc:
+            raise _TornNote(str(path)) from exc
+        raise
 
 
 def _outside_code(body: str, replace) -> str:
@@ -2805,7 +2929,7 @@ def _archive_old_compactions(
     if not reports_dir.exists():
         return 0
     archived = 0
-    for report_abs in sorted(reports_dir.glob("*.md")):
+    for report_abs in sorted(_md_files(reports_dir)):
         source = report_abs.relative_to(cli.vault_path)
         if source == compaction_path:
             continue
@@ -2824,7 +2948,7 @@ def _archive_old_compactions(
         body += f"- Superseded by {_wikilink(compaction_path)}.\n"
         dest_abs = cli.vault_path / dest
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        dest_abs.write_text(body, encoding="utf-8")
+        dest_abs.write_text(body, encoding="utf-8", newline="\n")
         report_abs.unlink()
     return archived
 
@@ -2847,7 +2971,7 @@ def _repoint_moved_links(cli: ObsidianCLI, moved: List[Tuple[Path, Path]]) -> Tu
     needles = {Path(old).name for old in old_to_new}
     root = cli.vault_path / PROJECT_ROOT
     links = notes = 0
-    for note in root.rglob("*.md") if root.exists() else []:
+    for note in _md_files(root, deep=True) if root.exists() else []:
         try:
             body = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -2904,7 +3028,7 @@ def _wrapper_titled_runs(run_dirs: Iterable[Path]) -> Iterator[Tuple[Path, str]]
     Stop hook now gives such a note: the reply's opening sentence."""
     common = _hook_helpers()
     for run_dir in run_dirs:
-        for note in sorted(run_dir.glob("*.md")) if run_dir.is_dir() else []:
+        for note in sorted(_md_files(run_dir)) if run_dir.is_dir() else []:
             if not _RUN_STAMP_RE.match(note.stem):
                 continue
             try:
@@ -2957,7 +3081,7 @@ def retitle_wrapper_runs(
     """
     failures = [] if failures is None else failures
     stem_counts: Dict[str, int] = {}
-    for existing in cli.vault_path.rglob("*.md"):
+    for existing in _md_files(cli.vault_path, deep=True):
         stem_counts[existing.stem.lower()] = stem_counts.get(existing.stem.lower(), 0) + 1
     planned: List[Tuple[Path, Path, str]] = []
     taken = set(stem_counts)
@@ -3026,7 +3150,7 @@ def _repoint_renamed_links(vault: Path, renamed: Sequence[Tuple[Path, Path, str]
 
     needles = set(by_name)
     failed: List[str] = []
-    for note in vault.rglob("*.md"):
+    for note in _md_files(vault, deep=True):
         try:
             text = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -3060,7 +3184,7 @@ def _retarget_run_links(cli: ObsidianCLI, relative_path: Path, moved: List[Tuple
     body = absolute.read_text(encoding="utf-8")
     updated = re.sub(r"\[\[([^\]|#]+)(?:\|([^\]]*))?\]\]", _retarget, body)
     if retargeted and not cli.dry_run:
-        absolute.write_text(updated, encoding="utf-8")
+        absolute.write_text(updated, encoding="utf-8", newline="\n")
     return retargeted
 
 
@@ -3074,7 +3198,7 @@ def _append_unique_line(cli: ObsidianCLI, relative_path: Path, line: str) -> Non
     if line in body:
         return
     separator = "" if body.endswith("\n") else "\n"
-    absolute.write_text(body + separator + line + "\n", encoding="utf-8")
+    absolute.write_text(body + separator + line + "\n", encoding="utf-8", newline="\n")
 
 
 def _collect_uncompacted_runs(
@@ -3092,7 +3216,7 @@ def _collect_uncompacted_runs(
         absolute_dir = vault_path / source_dir
         if not absolute_dir.exists():
             continue
-        for note in sorted(absolute_dir.glob("*.md")):
+        for note in sorted(_md_files(absolute_dir)):
             parsed = _parse_run_memory(
                 vault_path,
                 note.relative_to(vault_path),
@@ -3110,7 +3234,7 @@ def _collect_archived_runs(vault_path: Path, paths: NotePaths) -> List[RunMemory
     absolute_dir = vault_path / paths.archived_runs_dir
     if not absolute_dir.exists():
         return runs
-    for note in sorted(absolute_dir.glob("*.md")):
+    for note in sorted(_md_files(absolute_dir)):
         parsed = _parse_run_memory(
             vault_path,
             note.relative_to(vault_path),
@@ -3265,7 +3389,7 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
     now = now or datetime.now()
     candidates: List[Tuple[datetime, Path]] = []
     try:
-        entries = list(runs_dir.glob("*.md"))
+        entries = list(_md_files(runs_dir))
     except OSError:
         return None
     for note in entries:
@@ -3319,18 +3443,15 @@ def _would_lose_summary(summary: str, note_text: str) -> bool:
             and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in note_text)
 
 
-def _compaction_target(runs_dir: Path, session: str, summary: str = "",
-                       now: Optional[datetime] = None) -> Optional[Path]:
-    """Today's compaction note of this session that ``summary`` may replace, or None.
-
-    A fallback list of requests never replaces a real summary.
+def _compaction_target(runs_dir: Path, session: str, now: Optional[datetime] = None) -> Optional[Path]:
+    """Today's compaction note of this session, which the next compaction updates, or None.
 
     Each compaction summary restates the session so far, so a long session
     otherwise leaves dozens of near-copies a day that crowd out other notes."""
     if not session:
         return None
     day = (now or datetime.now()).strftime("%Y-%m-%d")
-    for note in sorted(runs_dir.glob(f"{day}-*.md"), reverse=True):
+    for note in sorted(_md_files(runs_dir, f"{day}-*.md"), reverse=True):
         try:
             text = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -3339,23 +3460,39 @@ def _compaction_target(runs_dir: Path, session: str, summary: str = "",
         found = _FRONT_SESSION_RE.search(front)
         if not found or found.group(1).strip() != session or not _is_compaction_note(front):
             continue
-        if _would_lose_summary(summary, text):
-            continue
         return note
     return None
 
 
 _EARLIER_HEADING = "## Earlier Compactions"
+# A fallback list below a real summary. It sits above "Actions Taken", so the
+# next real summary, which covers those requests, takes its place too.
+_SINCE_HEADING = "## Requests Since"
+
+
+def _add_fallback(body: str, summary: str) -> Tuple[str, int]:
+    """Keep the note's real summary and put the fallback list below it, in place
+    of an earlier fallback list."""
+    end = body.rfind("\n## Actions Taken\n")
+    if end < 0:
+        return body, 0
+    earlier = body.rfind(f"\n{_SINCE_HEADING}\n{_FALLBACK_SUMMARY}", 0, end)
+    kept = body[:end if earlier < 0 else earlier].rstrip("\n")
+    body = f"{kept}\n\n{_SINCE_HEADING}\n{summary.strip()}\n{body[end:]}"
+    # Not `created`: the summary above is still from before this compaction.
+    return re.sub(r"^updated:.*$", lambda _m: f"updated: {escape_yaml(now_iso())}",
+                  body, count=1, flags=re.MULTILINE), 1
 
 
 def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
-    """Put the newest summary in ``note``; the one it replaces leaves its title."""
+    """Put the newest summary in ``note``; the one it replaces leaves its title.
+
+    A fallback list of requests never replaces a real summary; it goes below it."""
     title = args.title.strip()
 
     def transform(body: str) -> Tuple[str, int]:
-        # Again, now under the lock: a real summary may have landed since the note was picked.
         if _would_lose_summary(args.summary, body):
-            return body, 0
+            return _add_fallback(body, args.summary)
         old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
         summary = re.search(r"^## Summary\n.*(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
         if not old_title or not summary:
@@ -3442,16 +3579,16 @@ def cmd_record_run(args: argparse.Namespace) -> None:
     compaction = _COMPACTION_TAGS <= set(parse_tags(args.tags))
     if compaction and not getattr(args, "no_merge", False) and not (
             _has_content(args.decisions) or _has_content(args.questions)):
-        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""), args.summary)
+        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""))
         if earlier is not None:
             note = earlier.relative_to(vault_path)
             if cli.dry_run:
-                print(f"[dry-run] would replace the summary in {note.as_posix()}")
+                print(f"[dry-run] would update the summary in {note.as_posix()}")
                 return
             if _replace_compaction(earlier, args):
                 _refresh_descriptions(vault_path, paths, note)
                 print(f"Recorded run note: {note.as_posix()}")
-                print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
+                print("Updated this session's compaction note from today; use --no-merge for a new note.")
                 return
     elif not compaction and not getattr(args, "no_merge", False):
         target = _merge_target(vault_path / paths.runs_dir,
@@ -4232,7 +4369,7 @@ def cmd_compact_project(args: argparse.Namespace) -> None:
         # Still retire reports an older obmem left behind next to the newest one.
         # "-compact-p-2" was written after "-compact-p" in the same minute.
         reports = sorted(
-            (vault_path / paths.compactions_dir).glob("*.md"),
+            _md_files(vault_path / paths.compactions_dir),
             key=lambda report: (report.stem[:15], int(m.group(1)) if (m := re.search(r"-(\d+)$", report.stem[16:])) else 1),
         ) if (vault_path / paths.compactions_dir).exists() else []
         if len(reports) > 1:
@@ -4350,8 +4487,8 @@ def cmd_compact_project(args: argparse.Namespace) -> None:
     print(f"Register links moved to archived runs: {retargeted}")
     print(f"Other links moved to archived runs, topics and reports: {repointed} in {repointed_notes} note(s)")
 
-    active_runs = len(list((vault_path / paths.runs_dir).glob("*.md"))) if (vault_path / paths.runs_dir).exists() else 0
-    archived_runs = len(list((vault_path / paths.archived_runs_dir).glob("*.md"))) if (vault_path / paths.archived_runs_dir).exists() else 0
+    active_runs = len(list(_md_files(vault_path / paths.runs_dir))) if (vault_path / paths.runs_dir).exists() else 0
+    archived_runs = len(list(_md_files(vault_path / paths.archived_runs_dir))) if (vault_path / paths.archived_runs_dir).exists() else 0
     print(f"Active run notes remaining: {active_runs}")
     print(f"Archived run notes available as evidence: {archived_runs}")
     print(f"Current memory: {paths.current_memory.as_posix()}")
@@ -4475,7 +4612,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
     project_root = vault_path / PROJECT_ROOT
     # Every link in the vault: (target, linking note's folder key, note, bare hub line, note's project).
     links: List[Tuple[str, str, Path, bool, Optional[Path]]] = []
-    for note in vault_path.rglob("*.md"):
+    for note in _md_files(vault_path, deep=True):
         rel = note.relative_to(vault_path)
         if any(part.startswith(".") for part in rel.parts):
             continue
@@ -4515,7 +4652,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
             continue
         link_line = _hub_link_line_re(list(gone))
         gone_files = {f"{name}.md" for name in gone}
-        for note in project_dir.rglob("*.md"):
+        for note in _md_files(project_dir, deep=True):
             text = _read_note(note)
             if text is None or note.name in gone_files:
                 continue
@@ -4530,7 +4667,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
 
             updated = link_line.sub(strip, text)
             if updated != text:
-                note.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                note.write_text(updated, encoding="utf-8", newline="\n", errors="surrogateescape")
         for name in gone:
             (project_dir / f"{name}.md").unlink()
     return removed, kept
@@ -4941,6 +5078,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):  # notes are UTF-8; a Windows pipe is not
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args()
     try:

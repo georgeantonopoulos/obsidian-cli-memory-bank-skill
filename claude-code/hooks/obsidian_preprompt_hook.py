@@ -112,6 +112,13 @@ _STEP_TIMEOUT = 3
 _TOTAL_TIMEOUT = 8
 
 
+# Another project's note has to be clearly about the prompt, and about as relevant
+# as this project's best note. Measured on 84 questions with known answers and 80
+# real prompts: lower limits let stray notes in, higher ones cost right answers.
+_OTHER_PROJECT_JEV_MIN = 0.75
+_OTHER_PROJECT_JEV_SLACK = 0.1
+
+
 def _jev_min() -> float:
     try:
         value = float(os.environ.get("OBMEM_JEV_MIN", _DEFAULT_JEV_MIN))
@@ -527,7 +534,7 @@ def _note_title(path: Path) -> str:
 def _vault_path(workspace: str) -> Path | None:
     try:
         result = subprocess.run([obmem_bin(), "show-vault", "--workspace", workspace],
-                                text=True, capture_output=True, check=False, timeout=_STEP_TIMEOUT)
+                                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_STEP_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return None
     text = result.stdout.strip() if result.returncode == 0 else ""
@@ -694,7 +701,7 @@ def _note_excerpts(selected_hits: str, workspace: str, query: str = "", other: s
             # anywhere in it; what is pasted in stays within its limit.
             result = subprocess.run(
                 [obmem_bin(), "read-note", "--path", path, "--full", "--workspace", workspace],
-                text=True, capture_output=True, check=False, timeout=_STEP_TIMEOUT,
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_STEP_TIMEOUT,
             )
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -744,7 +751,7 @@ def _search(project: str | None, query: str, intent: str, workspace: str, env: d
             [obmem_bin(), "search", *scope, "--query", query,
              "--intent=" + intent, "--min-jev", f"{_jev_min():.2f}",
              "--limit", str(_CANDIDATE_LIMIT), "--workspace", workspace],
-            text=True, capture_output=True, check=False, timeout=_SEARCH_TIMEOUT, env=env,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=_SEARCH_TIMEOUT, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -755,21 +762,45 @@ def _folder_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def _other_project_hit(everywhere: str, project: str) -> str:
+def _hit_jev(line: str) -> float | None:
+    """The Jev relevance printed on a search hit, None when Jev did not rank it."""
+    match = re.search(r"; Jev ([\d.]+)", line) if _SEARCH_HIT_RE.match(line) else None
+    return float(match.group(1)) if match else None
+
+
+def _never_shown(hit: str) -> bool:
+    match = _SEARCH_HIT_RE.match(hit)
+    return bool(match and (_MEMORY_COPY_RE.search(match.group(1)) or _LOW_VALUE_RE.search(match.group(1))))
+
+
+def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
     """Another project's note, when it outranks every note of this project.
 
     ``everywhere`` is one search across all projects. Its best useful hit is
     returned when it belongs to another project; when it belongs to this one,
     this project's own search already answers best and nothing is added.
+
+    With Jev scores it must also be clearly relevant and not well behind the best
+    note in ``own`` (this project's hits): the list order counts shared words
+    too, which let a loosely related note in above a better one from here.
     """
+    scores = [score for hit in own.splitlines()
+              if (score := _hit_jev(hit)) is not None and not _never_shown(hit)]
+    needed = max([_OTHER_PROJECT_JEV_MIN, *(score - _OTHER_PROJECT_JEV_SLACK for score in scores)])
     for line in everywhere.splitlines():
         match = _SEARCH_HIT_RE.match(line)
-        if not match or _MEMORY_COPY_RE.search(match.group(1)) or _LOW_VALUE_RE.search(match.group(1)):
+        if not match or _never_shown(line):
             continue
         parts = match.group(1).split("/")
         if len(parts) < 3:
             continue
-        return "" if _folder_key(parts[1]) == _folder_key(project) else line
+        if _folder_key(parts[1]) == _folder_key(project):
+            return ""
+        jev = _hit_jev(line)
+        # No score here though Jev judged ``own``: it did not answer this time.
+        if (jev is None and (scores or _JEV_GATED_RE.search(own))) or (jev is not None and round(needed - jev, 6) > 0):
+            continue
+        return line
     return ""
 
 
@@ -915,7 +946,7 @@ def main() -> int:
         vault = _vault_path(workspace)
         output = _drop_own_session(output, vault, session_id, since) if output else output
         everywhere = _drop_own_session(everywhere, vault, session_id, since) if everywhere else everywhere
-    other = _other_project_hit(everywhere, project)
+    other = _other_project_hit(everywhere, project, output)
     # Jev judged every candidate irrelevant: stay quiet rather than suggest a search.
     if not other and _JEV_GATED_RE.search(output):
         return _noop()

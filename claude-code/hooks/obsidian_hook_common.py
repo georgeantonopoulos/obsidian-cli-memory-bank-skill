@@ -9,14 +9,21 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import shutil
 import time
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+# Claude, obmem and the notes all speak UTF-8; pipes on Windows do not by default.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if isinstance(_stream, io.TextIOWrapper):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 ANTIGRAVITY_EDIT_TOOLS = frozenset({
@@ -45,6 +52,7 @@ def obmem_bin() -> str:
         return "obmem"
     for candidate in (
         Path.home() / ".local" / "bin" / "obmem",
+        Path.home() / ".local" / "bin" / "obmem.exe",
         Path("/opt/homebrew/bin/obmem"),
         Path("/usr/local/bin/obmem"),
     ):
@@ -430,7 +438,7 @@ def _git_toplevel(path: str) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", path, "rev-parse", "--show-toplevel"],
-            text=True, capture_output=True, check=False, timeout=5,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -474,7 +482,7 @@ def vault_mapped(workspace: str) -> bool:
     try:
         check = subprocess.run(
             [obmem_bin(), "show-vault", "--workspace", workspace],
-            text=True, capture_output=True, check=False, timeout=10,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1086,6 +1094,6 @@ def record_run(workspace: str, project: str, *, title: str, prompt: str, summary
     # reject the flag and lose the note; it simply ignores the variable.
     env = {**os.environ, "OBMEM_SESSION_ID": session} if session else None
     try:
-        return subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=60, env=env)
+        return subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True, check=False, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(cmd, 1, "", str(exc))
