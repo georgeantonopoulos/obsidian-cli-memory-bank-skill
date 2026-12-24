@@ -32,10 +32,10 @@ AI agent memory, Obsidian automation, local knowledge management, coding assista
 - **Run logging** — Records each agent session as a structured note: what was asked, what changed, why, and what's still open.
 - **Memory compaction** — Distills noisy `Runs/` history into `Current Memory`, topic notes, and archived evidence notes without deleting raw sources.
 - **Context retrieval** — Searches the vault before answering so prior decisions and context surface automatically.
-- **Recall from other projects** (Claude Code hooks) — When the best match for your prompt belongs to another project, that one note is added too.
-- **Recent work by date** (Claude Code hooks) — Ask "what did we work on lately?" to get the newest sessions across all projects, listed by date.
+- **Recall from other projects** (Claude Code and Antigravity hooks) — When the best match for your prompt belongs to another project, that one note is added too.
+- **Recent work by date** (Claude Code and Antigravity hooks) — Ask "what did we work on lately?" to get the newest sessions across all projects, listed by date.
 - **One note per session per day for compactions** (Claude Code hooks) — Each later compaction replaces the summary in the same note, so a long session doesn't fill the vault with near-copies.
-- **Clicked answers saved as decisions** (Claude Code hooks, optional) — Some tools send the button you clicked to Claude as a prompt. Describe that wording in `answer-prompts.txt`, and each question and answer is saved to the decision log. [Setup](claude-code/INSTALL.md#what-the-hooks-do).
+- **Clicked answers saved as decisions** (Claude Code and Antigravity hooks, optional) — Some tools send the button you clicked to the agent as a prompt. Add a pattern for that wording to `~/.config/obmem/answer-prompts.txt`, and each question and answer is saved to the decision log. [Setup](claude-code/INSTALL.md#what-the-hooks-do).
 - **Graph hygiene** — Audits for unresolved links, active-memory orphan notes, dead ends, and backlink coverage; cold `Archive/` evidence is excluded from orphan counts.
 
 ## How It Helps Discovery
