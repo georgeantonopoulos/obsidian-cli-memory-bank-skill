@@ -210,6 +210,15 @@ def normalize_workspace(path: Path) -> str:
     return str(path.resolve())
 
 
+def _md_files(folder: Path, pattern: str = "*.md", *, deep: bool = False) -> Iterator[Path]:
+    """The notes in ``folder``, with ``deep`` also below it. Every listing goes
+    through here: on drives without extended attributes (WebDAV, exFAT, many
+    network shares) macOS keeps a binary ``._name.md`` file beside each note."""
+    for path in folder.rglob(pattern) if deep else folder.glob(pattern):
+        if not path.name.startswith("._"):
+            yield path
+
+
 class ConfigStore:
     def __init__(self, state_file: Optional[Path] = None) -> None:
         if state_file is None:
@@ -230,8 +239,16 @@ class ConfigStore:
                 "audit_every_runs": DEFAULT_AUDIT_EVERY_RUNS,
                 "run_counters": {},
             }
-        with self.state_file.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        text = self.state_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            data = json.loads(text) if text.strip() else {}
+        except json.JSONDecodeError as exc:
+            data = exc
+        if not isinstance(data, dict):
+            # Never start over from defaults: the next save would drop every saved vault.
+            why = f"line {data.lineno}: {data.msg}" if isinstance(data, json.JSONDecodeError) else "not an object"
+            raise SystemExit(f"Settings file is not valid JSON ({why}): {self.state_file}\n"
+                             "Fix it, or move it away and run obmem set-vault again.")
         if "workspace_vaults" not in data or not isinstance(data["workspace_vaults"], dict):
             data["workspace_vaults"] = {}
         if "default_vault_path" not in data:
@@ -513,7 +530,7 @@ class ObsidianCLI:
             root = candidate
         if not root.exists():
             return []
-        return list(root.rglob("*.md"))
+        return list(_md_files(root, deep=True))
 
     def write_file(self, relative_path: Path, content: str, *, overwrite: bool) -> str:
         absolute = self.vault_path / relative_path
@@ -636,7 +653,7 @@ class ObsidianCLI:
         return "\n".join(lines)
 
     def audit_orphans(self, *, scope: Optional[Path] = None) -> str:
-        all_notes = list(self.vault_path.rglob("*.md"))
+        all_notes = list(_md_files(self.vault_path, deep=True))
         linked = _linked_note_stems(all_notes)
         orphans = []
         for note in self._audit_notes(scope):
@@ -671,7 +688,7 @@ class ObsidianCLI:
     def audit_backlinks(self, relative_path: Path, *, counts_only: bool) -> str:
         target = (self.vault_path / relative_path).stem
         backlinks: List[str] = []
-        for note in self.vault_path.rglob("*.md"):
+        for note in _md_files(self.vault_path, deep=True):
             if note.relative_to(self.vault_path) == relative_path:
                 continue
             if target in _extract_wikilinks(note.read_text(encoding="utf-8")):
@@ -994,7 +1011,7 @@ def _markdown_files(root: Path, vault: Path, *, skip_archive: bool) -> Iterator[
             subfolders[:] = [name for name in subfolders if name != "Archive"]
         subfolders.sort()
         for name in sorted(files):
-            if name.endswith(".md"):
+            if name.endswith(".md") and not name.startswith("._"):  # see _md_files
                 yield Path(folder) / name
 
 
@@ -1389,7 +1406,7 @@ def bootstrap_project(cli: ObsidianCLI, project: str) -> NotePaths:
     if project_dir.is_dir():
         canonical_homes = [
             candidate
-            for candidate in project_dir.glob("*.md")
+            for candidate in _md_files(project_dir)
             if candidate.name.casefold() == paths.home.name.casefold()
             or slugify(candidate.stem.removesuffix(" Home")) == paths.project_slug
         ]
@@ -1463,7 +1480,7 @@ def resolve_note_path(vault_path: Path, paths: NotePaths, reference: str) -> Opt
     for preferred in (project_abs / f"{target_stem}.md", project_abs / "Topics" / f"{target_stem}.md"):
         if preferred.is_file():
             return preferred.relative_to(vault_path)
-    matches = [p for p in project_abs.rglob("*.md") if p.stem == target_stem]
+    matches = [p for p in _md_files(project_abs, deep=True) if p.stem == target_stem]
     return matches[0].relative_to(vault_path) if len(matches) == 1 else None
 
 
@@ -2604,7 +2621,7 @@ def _archive_stale_topics(
         return 0
     active_names = {path.name for path in active_topic_paths}
     archived = 0
-    for topic_abs in sorted(topics_dir.glob("*.md")):
+    for topic_abs in sorted(_md_files(topics_dir)):
         if topic_abs.name in active_names:
             continue
         source = topic_abs.relative_to(cli.vault_path)
@@ -2739,7 +2756,26 @@ def _rewrite_note(path: Path, transform) -> int:
             out.write(updated.encode("utf-8"))
             out.flush()
             os.fsync(out.fileno())
-        os.replace(temp, path)
+        try:
+            os.replace(temp, path)
+        except OSError as exc:
+            # Windows refuses to replace a file that is open, and ours is (network
+            # drives can too, while an appender has it). Write into it instead; the
+            # full text stays in the temp file until that is done.
+            in_use = isinstance(exc, PermissionError) or exc.errno == errno.EBUSY
+            try:
+                target = path.open("r+b") if in_use else None
+            except OSError:
+                target = None
+            if target is None:
+                temp.unlink()
+                raise
+            with target:
+                target.write(updated.encode("utf-8"))
+                target.truncate()
+                target.flush()
+                os.fsync(target.fileno())
+            temp.unlink()
         return count
     except (OSError, UnicodeDecodeError):
         return 0
@@ -2805,7 +2841,7 @@ def _archive_old_compactions(
     if not reports_dir.exists():
         return 0
     archived = 0
-    for report_abs in sorted(reports_dir.glob("*.md")):
+    for report_abs in sorted(_md_files(reports_dir)):
         source = report_abs.relative_to(cli.vault_path)
         if source == compaction_path:
             continue
@@ -2847,7 +2883,7 @@ def _repoint_moved_links(cli: ObsidianCLI, moved: List[Tuple[Path, Path]]) -> Tu
     needles = {Path(old).name for old in old_to_new}
     root = cli.vault_path / PROJECT_ROOT
     links = notes = 0
-    for note in root.rglob("*.md") if root.exists() else []:
+    for note in _md_files(root, deep=True) if root.exists() else []:
         try:
             body = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -2904,7 +2940,7 @@ def _wrapper_titled_runs(run_dirs: Iterable[Path]) -> Iterator[Tuple[Path, str]]
     Stop hook now gives such a note: the reply's opening sentence."""
     common = _hook_helpers()
     for run_dir in run_dirs:
-        for note in sorted(run_dir.glob("*.md")) if run_dir.is_dir() else []:
+        for note in sorted(_md_files(run_dir)) if run_dir.is_dir() else []:
             if not _RUN_STAMP_RE.match(note.stem):
                 continue
             try:
@@ -2957,7 +2993,7 @@ def retitle_wrapper_runs(
     """
     failures = [] if failures is None else failures
     stem_counts: Dict[str, int] = {}
-    for existing in cli.vault_path.rglob("*.md"):
+    for existing in _md_files(cli.vault_path, deep=True):
         stem_counts[existing.stem.lower()] = stem_counts.get(existing.stem.lower(), 0) + 1
     planned: List[Tuple[Path, Path, str]] = []
     taken = set(stem_counts)
@@ -3026,7 +3062,7 @@ def _repoint_renamed_links(vault: Path, renamed: Sequence[Tuple[Path, Path, str]
 
     needles = set(by_name)
     failed: List[str] = []
-    for note in vault.rglob("*.md"):
+    for note in _md_files(vault, deep=True):
         try:
             text = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -3092,7 +3128,7 @@ def _collect_uncompacted_runs(
         absolute_dir = vault_path / source_dir
         if not absolute_dir.exists():
             continue
-        for note in sorted(absolute_dir.glob("*.md")):
+        for note in sorted(_md_files(absolute_dir)):
             parsed = _parse_run_memory(
                 vault_path,
                 note.relative_to(vault_path),
@@ -3110,7 +3146,7 @@ def _collect_archived_runs(vault_path: Path, paths: NotePaths) -> List[RunMemory
     absolute_dir = vault_path / paths.archived_runs_dir
     if not absolute_dir.exists():
         return runs
-    for note in sorted(absolute_dir.glob("*.md")):
+    for note in sorted(_md_files(absolute_dir)):
         parsed = _parse_run_memory(
             vault_path,
             note.relative_to(vault_path),
@@ -3265,7 +3301,7 @@ def _merge_target(runs_dir: Path, session: str, summary: str,
     now = now or datetime.now()
     candidates: List[Tuple[datetime, Path]] = []
     try:
-        entries = list(runs_dir.glob("*.md"))
+        entries = list(_md_files(runs_dir))
     except OSError:
         return None
     for note in entries:
@@ -3319,18 +3355,15 @@ def _would_lose_summary(summary: str, note_text: str) -> bool:
             and f"\n## Summary\n{_FALLBACK_SUMMARY}" not in note_text)
 
 
-def _compaction_target(runs_dir: Path, session: str, summary: str = "",
-                       now: Optional[datetime] = None) -> Optional[Path]:
-    """Today's compaction note of this session that ``summary`` may replace, or None.
-
-    A fallback list of requests never replaces a real summary.
+def _compaction_target(runs_dir: Path, session: str, now: Optional[datetime] = None) -> Optional[Path]:
+    """Today's compaction note of this session, which the next compaction updates, or None.
 
     Each compaction summary restates the session so far, so a long session
     otherwise leaves dozens of near-copies a day that crowd out other notes."""
     if not session:
         return None
     day = (now or datetime.now()).strftime("%Y-%m-%d")
-    for note in sorted(runs_dir.glob(f"{day}-*.md"), reverse=True):
+    for note in sorted(_md_files(runs_dir, f"{day}-*.md"), reverse=True):
         try:
             text = note.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -3339,23 +3372,39 @@ def _compaction_target(runs_dir: Path, session: str, summary: str = "",
         found = _FRONT_SESSION_RE.search(front)
         if not found or found.group(1).strip() != session or not _is_compaction_note(front):
             continue
-        if _would_lose_summary(summary, text):
-            continue
         return note
     return None
 
 
 _EARLIER_HEADING = "## Earlier Compactions"
+# A fallback list below a real summary. It sits above "Actions Taken", so the
+# next real summary, which covers those requests, takes its place too.
+_SINCE_HEADING = "## Requests Since"
+
+
+def _add_fallback(body: str, summary: str) -> Tuple[str, int]:
+    """Keep the note's real summary and put the fallback list below it, in place
+    of an earlier fallback list."""
+    end = body.rfind("\n## Actions Taken\n")
+    if end < 0:
+        return body, 0
+    earlier = body.rfind(f"\n{_SINCE_HEADING}\n{_FALLBACK_SUMMARY}", 0, end)
+    kept = body[:end if earlier < 0 else earlier].rstrip("\n")
+    body = f"{kept}\n\n{_SINCE_HEADING}\n{summary.strip()}\n{body[end:]}"
+    # Not `created`: the summary above is still from before this compaction.
+    return re.sub(r"^updated:.*$", lambda _m: f"updated: {escape_yaml(now_iso())}",
+                  body, count=1, flags=re.MULTILINE), 1
 
 
 def _replace_compaction(note: Path, args: argparse.Namespace) -> bool:
-    """Put the newest summary in ``note``; the one it replaces leaves its title."""
+    """Put the newest summary in ``note``; the one it replaces leaves its title.
+
+    A fallback list of requests never replaces a real summary; it goes below it."""
     title = args.title.strip()
 
     def transform(body: str) -> Tuple[str, int]:
-        # Again, now under the lock: a real summary may have landed since the note was picked.
         if _would_lose_summary(args.summary, body):
-            return body, 0
+            return _add_fallback(body, args.summary)
         old_title = re.search(r"^# (.+)$", body, re.MULTILINE)
         summary = re.search(r"^## Summary\n.*(?=^## Actions Taken$)", body, re.MULTILINE | re.DOTALL)
         if not old_title or not summary:
@@ -3442,16 +3491,16 @@ def cmd_record_run(args: argparse.Namespace) -> None:
     compaction = _COMPACTION_TAGS <= set(parse_tags(args.tags))
     if compaction and not getattr(args, "no_merge", False) and not (
             _has_content(args.decisions) or _has_content(args.questions)):
-        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""), args.summary)
+        earlier = _compaction_target(vault_path / paths.runs_dir, _run_extra(args).get("session", ""))
         if earlier is not None:
             note = earlier.relative_to(vault_path)
             if cli.dry_run:
-                print(f"[dry-run] would replace the summary in {note.as_posix()}")
+                print(f"[dry-run] would update the summary in {note.as_posix()}")
                 return
             if _replace_compaction(earlier, args):
                 _refresh_descriptions(vault_path, paths, note)
                 print(f"Recorded run note: {note.as_posix()}")
-                print("Replaced this session's earlier compaction summary from today; use --no-merge for a new note.")
+                print("Updated this session's compaction note from today; use --no-merge for a new note.")
                 return
     elif not compaction and not getattr(args, "no_merge", False):
         target = _merge_target(vault_path / paths.runs_dir,
@@ -4232,7 +4281,7 @@ def cmd_compact_project(args: argparse.Namespace) -> None:
         # Still retire reports an older obmem left behind next to the newest one.
         # "-compact-p-2" was written after "-compact-p" in the same minute.
         reports = sorted(
-            (vault_path / paths.compactions_dir).glob("*.md"),
+            _md_files(vault_path / paths.compactions_dir),
             key=lambda report: (report.stem[:15], int(m.group(1)) if (m := re.search(r"-(\d+)$", report.stem[16:])) else 1),
         ) if (vault_path / paths.compactions_dir).exists() else []
         if len(reports) > 1:
@@ -4350,8 +4399,8 @@ def cmd_compact_project(args: argparse.Namespace) -> None:
     print(f"Register links moved to archived runs: {retargeted}")
     print(f"Other links moved to archived runs, topics and reports: {repointed} in {repointed_notes} note(s)")
 
-    active_runs = len(list((vault_path / paths.runs_dir).glob("*.md"))) if (vault_path / paths.runs_dir).exists() else 0
-    archived_runs = len(list((vault_path / paths.archived_runs_dir).glob("*.md"))) if (vault_path / paths.archived_runs_dir).exists() else 0
+    active_runs = len(list(_md_files(vault_path / paths.runs_dir))) if (vault_path / paths.runs_dir).exists() else 0
+    archived_runs = len(list(_md_files(vault_path / paths.archived_runs_dir))) if (vault_path / paths.archived_runs_dir).exists() else 0
     print(f"Active run notes remaining: {active_runs}")
     print(f"Archived run notes available as evidence: {archived_runs}")
     print(f"Current memory: {paths.current_memory.as_posix()}")
@@ -4475,7 +4524,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
     project_root = vault_path / PROJECT_ROOT
     # Every link in the vault: (target, linking note's folder key, note, bare hub line, note's project).
     links: List[Tuple[str, str, Path, bool, Optional[Path]]] = []
-    for note in vault_path.rglob("*.md"):
+    for note in _md_files(vault_path, deep=True):
         rel = note.relative_to(vault_path)
         if any(part.startswith(".") for part in rel.parts):
             continue
@@ -4515,7 +4564,7 @@ def prune_template_hubs(vault_path: Path, project_dirs: Sequence[Path], apply: b
             continue
         link_line = _hub_link_line_re(list(gone))
         gone_files = {f"{name}.md" for name in gone}
-        for note in project_dir.rglob("*.md"):
+        for note in _md_files(project_dir, deep=True):
             text = _read_note(note)
             if text is None or note.name in gone_files:
                 continue

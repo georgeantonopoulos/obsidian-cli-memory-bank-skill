@@ -112,6 +112,13 @@ _STEP_TIMEOUT = 3
 _TOTAL_TIMEOUT = 8
 
 
+# Another project's note has to be clearly about the prompt, and about as relevant
+# as this project's best note. Measured on 84 questions with known answers and 80
+# real prompts: lower limits let stray notes in, higher ones cost right answers.
+_OTHER_PROJECT_JEV_MIN = 0.75
+_OTHER_PROJECT_JEV_SLACK = 0.1
+
+
 def _jev_min() -> float:
     try:
         value = float(os.environ.get("OBMEM_JEV_MIN", _DEFAULT_JEV_MIN))
@@ -755,12 +762,22 @@ def _folder_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def _other_project_hit(everywhere: str, project: str) -> str:
+def _hit_jev(line: str) -> float | None:
+    """The Jev relevance printed on a search hit, None when Jev did not rank it."""
+    match = re.search(r"; Jev ([\d.]+)", line) if _SEARCH_HIT_RE.match(line) else None
+    return float(match.group(1)) if match else None
+
+
+def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
     """Another project's note, when it outranks every note of this project.
 
     ``everywhere`` is one search across all projects. Its best useful hit is
     returned when it belongs to another project; when it belongs to this one,
     this project's own search already answers best and nothing is added.
+
+    With Jev scores it must also be clearly relevant and not well behind the best
+    note in ``own`` (this project's hits): the list order counts shared words
+    too, which let a loosely related note in above a better one from here.
     """
     for line in everywhere.splitlines():
         match = _SEARCH_HIT_RE.match(line)
@@ -769,7 +786,14 @@ def _other_project_hit(everywhere: str, project: str) -> str:
         parts = match.group(1).split("/")
         if len(parts) < 3:
             continue
-        return "" if _folder_key(parts[1]) == _folder_key(project) else line
+        if _folder_key(parts[1]) == _folder_key(project):
+            return ""
+        jev = _hit_jev(line)
+        if jev is not None:
+            best = max((_hit_jev(hit) or 0.0 for hit in own.splitlines()), default=0.0)
+            if jev < _OTHER_PROJECT_JEV_MIN or jev < best - _OTHER_PROJECT_JEV_SLACK:
+                return ""
+        return line
     return ""
 
 
@@ -915,7 +939,7 @@ def main() -> int:
         vault = _vault_path(workspace)
         output = _drop_own_session(output, vault, session_id, since) if output else output
         everywhere = _drop_own_session(everywhere, vault, session_id, since) if everywhere else everywhere
-    other = _other_project_hit(everywhere, project)
+    other = _other_project_hit(everywhere, project, output)
     # Jev judged every candidate irrelevant: stay quiet rather than suggest a search.
     if not other and _JEV_GATED_RE.search(output):
         return _noop()

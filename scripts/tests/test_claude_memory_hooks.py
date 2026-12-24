@@ -820,6 +820,18 @@ Progress uses measured counts.
         # Project names compare the way obmem names their folders.
         self.assertEqual(HOOK._other_project_hit("  Project Memory/my-app/Topics/A.md (score 3)", "My App"), "")
 
+    def test_other_project_hit_has_to_be_as_relevant_as_this_projects_notes(self) -> None:
+        def pick(theirs: str, *ours: str) -> bool:
+            own = "\n".join(f"  Project Memory/demo/Topics/N{i}.md (score 9; Jev {jev})" for i, jev in enumerate(ours))
+            other = f"  Project Memory/other-app/Topics/Login.md (score 442; Jev {theirs}; best)"
+            return bool(HOOK._other_project_hit(f"{other}\n{own}", "Demo", own))
+
+        self.assertTrue(pick("0.98"))
+        self.assertTrue(pick("0.98", "0.60", "0.98"))
+        self.assertTrue(pick("0.90", "0.95"))  # about as relevant
+        self.assertFalse(pick("0.80", "0.60", "0.97"))
+        self.assertFalse(pick("0.56"))  # shared words, loosely related
+
     def test_jev_min_env_override_is_clamped(self) -> None:
         with patch.dict(os.environ, {"OBMEM_JEV_MIN": "0.5"}):
             self.assertEqual(HOOK._jev_min(), 0.5)

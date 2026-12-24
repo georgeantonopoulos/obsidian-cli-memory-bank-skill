@@ -268,10 +268,18 @@ class ObsidianMemoryTests(unittest.TestCase):
             self._compaction(vault, "Compaction summary: demo", fallback + "fix one")
             self._compaction(vault, "Compaction summary: demo", fallback + "fix two")
             texts = sorted(p.read_text() for p in runs.glob("*.md"))
-            self.assertEqual(len(texts), 2)
-            self.assertIn("The full state of the work.", "".join(texts))
-            self.assertIn("- fix two", "".join(texts))
-            self.assertNotIn("- fix one", "".join(texts))
+            self.assertEqual(len(texts), 1)
+            self.assertIn("# Compaction: export", texts[0])
+            self.assertIn("The full state of the work.", texts[0])
+            self.assertIn("- fix two", texts[0])
+            self.assertNotIn("- fix one", texts[0])
+            # The next summary covers those requests, so they go with the old one.
+            self._compaction(vault, "Compaction: import", "The newer state.")
+            texts = [p.read_text() for p in runs.glob("*.md")]
+            self.assertEqual(len(texts), 1)
+            self.assertIn("## Summary\nThe newer state.\n\n## Actions Taken\n", texts[0])
+            self.assertNotIn("- fix two", texts[0])
+            self.assertIn("Compaction: export", texts[0].split("## Earlier Compactions")[1])
 
     def test_summary_quoting_the_note_headings_is_replaced_whole(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -310,7 +318,7 @@ class ObsidianMemoryTests(unittest.TestCase):
             note = next((vault / "Project Memory/demo/Runs").glob("*.md"))
             self._compaction(vault, "Compaction: export", "The full state of the work.")
             late = argparse.Namespace(title="Compaction summary: demo", summary=fallback)
-            self.assertFalse(obsidian_memory._replace_compaction(note, late))
+            self.assertTrue(obsidian_memory._replace_compaction(note, late))
             self.assertIn("The full state of the work.", note.read_text())
 
     def test_simultaneous_state_updates_are_all_counted_and_never_read_half_written(self) -> None:
@@ -329,6 +337,34 @@ class ObsidianMemoryTests(unittest.TestCase):
             self.assertEqual(obsidian_memory.ConfigStore(state).bump_run_counter(Path(tmp), "demo"), 81)
             self.assertEqual(state.stat().st_mode & 0o777, 0o600)
             self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+    def test_companion_files_of_macos_are_not_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            runs = vault / "Project Memory/demo/Runs"
+            self._compaction(vault, "Compaction: one", "State one.")
+            for note in list(vault.rglob("*.md")):
+                note.with_name(f"._{note.name}").write_bytes(b"\x00\x05\x16\x07\xb0")
+            self._compaction(vault, "Compaction: two", "State two.")
+            notes = [p for p in runs.glob("*.md") if not p.name.startswith("._")]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("State two.", notes[0].read_text())
+            # Anything that lists notes another way would trip over these files again.
+            source = Path(obsidian_memory.__file__).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"glob\(f?[\"'][^\"'\n]*\.md", source), [])
+
+    def test_damaged_settings_file_is_reported_and_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            for text in ('{"default_vault_path": "/vault"', "[]"):
+                state.write_text(text)
+                with self.subTest(text=text), self.assertRaises(SystemExit) as caught:
+                    obsidian_memory.ConfigStore(state).set_audit_every_runs(9)
+                self.assertIn(str(state), str(caught.exception))
+                self.assertEqual(state.read_text(), text)
+            state.write_text("")  # nothing in it to lose
+            obsidian_memory.ConfigStore(state).set_audit_every_runs(9)
+            self.assertEqual(obsidian_memory.ConfigStore(state).get_audit_every_runs(), 9)
 
     def test_state_is_saved_where_replacing_or_locking_is_refused(self) -> None:
         for module, name, error in ((os, "replace", PermissionError(13, "in use")),
@@ -2237,6 +2273,17 @@ class RepointMovedLinksTests(unittest.TestCase):
             text = note.read_text()
             self.assertIn("```\n[[Project Memory/demo/Runs/x]]\n````", text)
             self.assertIn("Real: [[Project Memory/demo/Archive/Runs/x]]", text)
+
+    def test_rewrite_works_where_an_open_file_cannot_be_replaced(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "n.md"
+            note.write_text("see [[a much longer old name]]\n")
+            with patch("os.replace", side_effect=PermissionError("file is open")):
+                count = _rewrite_note(note, lambda t: (t.replace("a much longer old name", "new"), 1))
+            self.assertEqual(count, 1)
+            self.assertEqual(note.read_text(), "see [[new]]\n")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["n.md"])
 
     def test_append_during_a_rewrite_is_not_lost(self) -> None:
         import threading

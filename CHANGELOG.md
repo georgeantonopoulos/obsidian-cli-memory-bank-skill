@@ -24,7 +24,26 @@
   Run Log, MOC and Related entries describe the new summary.
   Compaction notes and ordinary notes no longer merge into
   each other. The list of recent requests saved when no summary is found never
-  replaces a real summary; it gets a note of its own. `--no-merge` still forces a new note.
+  replaces a real summary; it goes below it, until the next summary covers it.
+  `--no-merge` still forces a new note.
+
+- **Notes from other projects have to be relevant, not just share words.** The
+  prompt hook adds one note from another project when it ranks above this
+  project's own. With Jev on, it now needs a relevance of 0.75, no more than 0.1
+  below this project's best note. On 80 real prompts it added 9 such notes
+  instead of 13, and on 39 questions about another project it still found 27 of
+  the 28 right notes.
+
+- **Vaults on network drives and exFAT disks work on macOS.** macOS keeps a
+  hidden `._name.md` file beside each note there. They were counted as notes,
+  and saving or compacting crashed when one was read.
+
+- **Compaction updates links on Windows.** Windows refuses to replace a note
+  that is open, so notes linking to an archived run silently kept the old link.
+  The note is now written in place when the replacement is refused.
+
+- **A damaged settings file is reported, not a crash.** `obmem` names the file
+  and leaves it as it is. An empty one counts as no settings.
 
 - **Compaction summaries without colons are read by section.** Claude Code now
   often writes `1. **Primary Request and Intent**` or `## 1. ...` with no colon,
