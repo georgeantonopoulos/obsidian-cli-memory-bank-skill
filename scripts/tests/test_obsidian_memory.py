@@ -2304,6 +2304,67 @@ class RepointMovedLinksTests(unittest.TestCase):
             self.assertEqual(note.read_text(), "see [[new]]\n")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["n.md"])
 
+    def test_a_torn_in_place_write_keeps_a_whole_copy(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        gone = OSError(errno.EIO, "drive gone")
+        for failures, whole, error in (([None, gone, gone], False, None),
+                                       ([None, KeyboardInterrupt(), None], True, KeyboardInterrupt)):
+            with self.subTest(whole=whole), tempfile.TemporaryDirectory() as tmp:
+                note = Path(tmp) / "n.md"
+                note.write_text("original\n")
+                err = io.StringIO()
+                with patch("os.replace", side_effect=PermissionError), patch("os.fsync", side_effect=failures), \
+                        contextlib.redirect_stderr(err), \
+                        self.assertRaises(error) if error else contextlib.nullcontext():
+                    self.assertEqual(_rewrite_note(note, lambda t: ("changed\n", 1)), 0)
+                copies = [p for p in Path(tmp).iterdir() if p != note]
+                if whole:
+                    self.assertEqual((note.read_text(), copies), ("original\n", []))
+                else:
+                    self.assertEqual([p.read_text() for p in copies], ["changed\n"])
+                    self.assertIn(str(copies[0]), err.getvalue())
+
+    def test_rewrite_keeps_a_line_added_while_the_replacement_is_refused(self) -> None:
+        from scripts.obsidian_memory import _rewrite_note
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "n.md"
+            note.write_text("see [[old]]\n")
+            calls = []
+
+            def refuse(*_):
+                if not calls:
+                    with note.open("a") as other:
+                        other.write("- appended\n")
+                calls.append(1)
+                raise PermissionError("in use")
+
+            with patch("os.replace", side_effect=refuse):
+                self.assertEqual(_rewrite_note(note, lambda t: (t.replace("old", "new"), 1)), 1)
+            self.assertEqual(note.read_text(), "see [[new]]\n- appended\n")
+
+    def test_a_drive_that_always_refuses_the_lock_does_not_hang(self) -> None:
+        clock = iter(range(0, 1000, 10))
+        locking = MagicMock(LK_NBLCK=1, LK_UNLCK=0)
+        locking.locking.side_effect = PermissionError("denied")
+        with tempfile.TemporaryFile() as handle, patch.object(obsidian_memory, "fcntl", None), \
+                patch.object(obsidian_memory, "msvcrt", locking), patch.object(obsidian_memory.time, "sleep"), \
+                patch.object(obsidian_memory.time, "monotonic", lambda: next(clock)):
+            with obsidian_memory._note_lock(handle) as lock:
+                self.assertFalse(lock.locked)
+
+    def test_audit_reads_past_a_note_that_is_not_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Project Memory" / "demo" / "Bad.md"
+            note.parent.mkdir(parents=True)
+            note.write_bytes(b"caf\xe9 [[x]]\n")
+            state = Path(tmp) / "state.json"
+            state.write_text(json.dumps({"default_vault_path": tmp}))
+            args = build_parser().parse_args(["audit", "--project", "demo"])
+            with patch.dict(os.environ, {"OBMEM_STATE_FILE": str(state)}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                args.func(args)
+            self.assertTrue(out.getvalue())
+
     def test_rewrite_keeps_a_line_added_without_the_lock(self) -> None:
         from scripts.obsidian_memory import _rewrite_note
         for refused in (False, True):

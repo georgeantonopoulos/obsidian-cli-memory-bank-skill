@@ -797,8 +797,8 @@ def _other_project_hit(everywhere: str, project: str, own: str = "") -> str:
         if _folder_key(parts[1]) == _folder_key(project):
             return ""
         jev = _hit_jev(line)
-        # No score here but scores in ``own``: Jev did not answer this time.
-        if (jev is None and scores) or (jev is not None and round(needed - jev, 6) > 0):
+        # No score here though Jev judged ``own``: it did not answer this time.
+        if (jev is None and (scores or _JEV_GATED_RE.search(own))) or (jev is not None and round(needed - jev, 6) > 0):
             continue
         return line
     return ""

@@ -842,7 +842,8 @@ Progress uses measured counts.
                          "  Project Memory/b/N")
         # Jev ranked this project's notes but did not answer for all projects.
         ours = "  Project Memory/demo/Topics/N.md (score 9; Jev 0.60)"
-        self.assertEqual(HOOK._other_project_hit("  Project Memory/b/N.md (score 300)", "Demo", ours), "")
+        for own in (ours, "3 notes matched; none cleared the Jev threshold"):
+            self.assertEqual(HOOK._other_project_hit("  Project Memory/b/N.md (score 300)", "Demo", own), "")
 
     def test_jev_min_env_override_is_clamped(self) -> None:
         with patch.dict(os.environ, {"OBMEM_JEV_MIN": "0.5"}):

@@ -694,7 +694,7 @@ class ObsidianCLI:
     def audit_deadends(self, *, scope: Optional[Path] = None) -> str:
         deadends: List[Path] = []
         for note in self._audit_notes(scope):
-            if not _extract_wikilinks(note.read_text(encoding="utf-8")):
+            if not _extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")):
                 deadends.append(note)
         if not deadends:
             return "0 dead-end note(s)."
@@ -711,7 +711,7 @@ class ObsidianCLI:
         for note in _md_files(self.vault_path, deep=True):
             if note.relative_to(self.vault_path) == relative_path:
                 continue
-            if target in _extract_wikilinks(note.read_text(encoding="utf-8")):
+            if target in _extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")):
                 backlinks.append(note.relative_to(self.vault_path).as_posix())
         if counts_only:
             return f"{len(backlinks)} backlink(s) to [[{target}]]."
@@ -1371,7 +1371,7 @@ def _without_dead_links(text: str, index: _NoteIndex) -> str:
 def _linked_note_stems(notes: List[Path]) -> set[str]:
     linked: set[str] = set()
     for note in notes:
-        linked.update(_extract_wikilinks(note.read_text(encoding="utf-8")))
+        linked.update(_extract_wikilinks(note.read_text(encoding="utf-8", errors="replace")))
     return linked
 
 
@@ -2743,15 +2743,18 @@ class _note_lock:
             if fcntl is not None:
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
                 self.locked = True
-            while msvcrt is not None and not self.locked:
+            # Nobody holds it this long: a drive that always says no has no locks.
+            deadline = time.monotonic() + 30
+            while msvcrt is not None and not self.locked and time.monotonic() < deadline:
                 try:
                     self._windows(msvcrt.LK_NBLCK)
                     self.locked = True
                 except PermissionError:  # someone else has it
                     time.sleep(0.01)
         except OSError as exc:
-            # EINVAL is what Windows answers for a drive without locks.
-            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL):
+            # EINVAL is what Windows answers for a drive without locks; EBADF is
+            # what NFS on Linux answers for a file opened only for reading.
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL, errno.EBADF):
                 raise
         return self
 
@@ -2805,6 +2808,7 @@ def _rewrite_note(path: Path, transform) -> int:
             if "\r\n" in raw and raw.count("\r\n") == raw.count("\n"):  # a Windows note stays one
                 updated = updated.replace("\n", "\r\n")
             after = updated.encode("utf-8")
+            torn = False
             try:
                 with temp.open("wb") as out:
                     out.write(after)
@@ -2821,17 +2825,29 @@ def _rewrite_note(path: Path, transform) -> int:
                     # (network drives can too, while an appender has it).
                     if not (isinstance(exc, PermissionError) or exc.errno == errno.EBUSY):
                         raise
-                    _write_in_place(path, before, after)
+                    if path.read_bytes() != before:  # changed while we tried
+                        continue
+                    try:
+                        _write_in_place(path, before, after)
+                    except _TornNote:
+                        torn = True
+                        print(f"Could not finish writing {path}; its full text is in {temp}", file=sys.stderr)
+                        return 0
                 return count
             finally:
-                with contextlib.suppress(OSError):
-                    temp.unlink()
+                if not torn:  # else the temp file is the only whole copy
+                    with contextlib.suppress(OSError):
+                        temp.unlink()
         return 0
     except (OSError, UnicodeDecodeError):
         return 0
     finally:
         lock.__exit__()
         handle.close()
+
+
+class _TornNote(Exception):
+    """Neither the new nor the old text could be written whole."""
 
 
 def _write_in_place(path: Path, before: bytes, after: bytes) -> None:
@@ -2845,8 +2861,11 @@ def _write_in_place(path: Path, before: bytes, after: bytes) -> None:
 
     try:
         write(after)
-    except OSError:
-        write(before)
+    except BaseException:  # Ctrl-C too
+        try:
+            write(before)
+        except OSError as exc:
+            raise _TornNote(str(path)) from exc
         raise
 
 
