@@ -15,6 +15,8 @@ obmem --help
 obmem doctor
 ```
 
+On Windows, install with the commands in the [README](../README.md#install).
+
 ## 2) Install the skill
 
 Copy or symlink the Claude Code skill into your skills directory:
@@ -107,6 +109,16 @@ Add hook entries to `~/.claude/settings.json` under the `"hooks"` key:
 ```
 
 If you already have hooks configured for these events, append the new hook group to the existing array.
+
+### Windows
+
+Run the copy commands above in Git Bash, from a clone of this repository (`git clone https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-skill.git`, then `cd obsidian-cli-memory-bank-skill`). Windows often has no working `python3` command (it may open the Microsoft Store instead), so write `py` instead of `python3` in each hook command:
+
+```json
+"command": "py ~/.claude/hooks/obsidian_preprompt_hook.py"
+```
+
+The hooks are tested on Windows with Git Bash as the shell.
 
 ### What the hooks do
 

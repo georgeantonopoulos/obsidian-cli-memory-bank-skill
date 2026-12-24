@@ -32,6 +32,10 @@ AI agent memory, Obsidian automation, local knowledge management, coding assista
 - **Run logging** — Records each agent session as a structured note: what was asked, what changed, why, and what's still open.
 - **Memory compaction** — Distills noisy `Runs/` history into `Current Memory`, topic notes, and archived evidence notes without deleting raw sources.
 - **Context retrieval** — Searches the vault before answering so prior decisions and context surface automatically.
+- **Recall from other projects** (Claude Code and Antigravity hooks) — When the best match for your prompt belongs to another project, that one note is added too.
+- **Recent work by date** (Claude Code and Antigravity hooks) — Ask "what did we work on lately?" to get the newest sessions across all projects, listed by date.
+- **One note per session per day for compactions** (Claude Code hooks) — Each later compaction replaces the summary in the same note, so a long session doesn't fill the vault with near-copies.
+- **Clicked answers saved as decisions** (Claude Code and Antigravity hooks, optional) — Some tools send the button you clicked to the agent as a prompt. Add a pattern for that wording to `~/.config/obmem/answer-prompts.txt`, and each question and answer is saved to the decision log. [Setup](claude-code/INSTALL.md#what-the-hooks-do).
 - **Graph hygiene** — Audits for unresolved links, active-memory orphan notes, dead ends, and backlink coverage; cold `Archive/` evidence is excluded from orphan counts.
 
 ## How It Helps Discovery
@@ -56,7 +60,17 @@ pipx install git+https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-
 obmem doctor
 ```
 
-**Requirements**: Python 3.10+ and write access to the vault folder. `obmem` uses file-backed vault
+On Windows, install [Git](https://git-scm.com/) and Python first, then run this in PowerShell:
+
+```powershell
+py -m pip install --user pipx
+py -m pipx ensurepath
+py -m pipx install git+https://github.com/georgeantonopoulos/obsidian-cli-memory-bank-skill.git
+```
+
+Open a new terminal so `obmem` is found, and check it with `obmem doctor`. For the Claude Code hooks on Windows, see [`claude-code/INSTALL.md`](claude-code/INSTALL.md#windows).
+
+**Requirements**: macOS, Linux or Windows, Python 3.10+ and write access to the vault folder. `obmem` uses file-backed vault
 operations for create, append, read, search, and audit, so Obsidian desktop does not need to be
 running. If `obsidian-cli` is installed, `doctor` reports it as an optional helper, but the memory
 bank does not depend on the app IPC bridge.
@@ -357,6 +371,11 @@ Use `--workspace "/path"` on any command to target a different workspace.
 - Obsidian desktop, its official bundled CLI, a separately installed `obsidian-cli`, and `obmem` have independent update paths. Core `obmem` operations remain file-backed.
 - Choose manual recording or hook recording for a task; using both creates duplicate memory.
 - Sanitize prompts and summaries before persistence. Never record secrets, credentials, access links, or unnecessary personal data.
+
+## Known Limits
+
+- **Vaults on a network drive**: some network drives let two programs hold the same file lock. Two sessions that save to the same note at the same moment can then overwrite each other's change; saves one after the other are fine. If several sessions write to one vault at once, keep it on a local disk.
+- **Not tested**: vaults on Windows file shares and on NFS.
 
 ## Star History
 
