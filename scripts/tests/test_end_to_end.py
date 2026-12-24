@@ -25,8 +25,9 @@ class EndToEndTests(unittest.TestCase):
         for folder in (self.vault, self.work, bindir):
             folder.mkdir()
         script = REPO / "scripts" / "obsidian_memory.py"
-        if os.name == "nt":
-            (bindir / "obmem.bat").write_text(f'@"{sys.executable}" "{script}" %*\n')
+        if os.name == "nt":  # hooks start obmem.exe, which only an install makes
+            if not shutil.which("obmem"):
+                self.skipTest("needs obmem installed: pip install .")
         else:
             stub = bindir / "obmem"
             stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')

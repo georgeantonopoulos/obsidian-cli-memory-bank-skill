@@ -52,6 +52,7 @@ def obmem_bin() -> str:
         return "obmem"
     for candidate in (
         Path.home() / ".local" / "bin" / "obmem",
+        Path.home() / ".local" / "bin" / "obmem.exe",
         Path("/opt/homebrew/bin/obmem"),
         Path("/usr/local/bin/obmem"),
     ):
