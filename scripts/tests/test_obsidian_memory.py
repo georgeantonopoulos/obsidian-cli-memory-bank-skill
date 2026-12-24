@@ -273,6 +273,9 @@ class ObsidianMemoryTests(unittest.TestCase):
             self.assertIn("The full state of the work.", texts[0])
             self.assertIn("- fix two", texts[0])
             self.assertNotIn("- fix one", texts[0])
+            memory = obsidian_memory._parse_run_memory(vault, next(runs.glob("*.md")).relative_to(vault))
+            self.assertIn("The full state of the work.", memory.summary)
+            self.assertIn("- fix two", memory.summary)  # so compact-project sees them
             # The next summary covers those requests, so they go with the old one.
             self._compaction(vault, "Compaction: import", "The newer state.")
             texts = [p.read_text() for p in runs.glob("*.md")]

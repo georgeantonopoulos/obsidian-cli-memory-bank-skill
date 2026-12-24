@@ -2254,6 +2254,9 @@ def _parse_run_memory(
     actions = _section(body, "Actions Taken")
     decisions = _section(body, "Decisions")
     questions = _section(body, "Open Questions")
+    # Requests a compaction without a summary of its own left below this one.
+    since = _section(body, _SINCE_HEADING.removeprefix("## "))
+    summary = "\n".join(filter(None, [summary, since]))
     # Merged saves: the latest update states where the work ended up.
     updates = _run_updates(body)
     if updates:
